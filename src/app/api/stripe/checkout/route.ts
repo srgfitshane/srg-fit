@@ -28,10 +28,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Enter a valid email and a name under 120 characters' }, { status: 400 })
     }
     const name = typeof rawName === 'string' ? rawName.trim() : undefined
-    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/+$/, '')
+    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL
     if (!siteUrl || !process.env.STRIPE_SECRET_KEY) {
       return NextResponse.json({ error: 'Signup is temporarily unavailable. Please contact Shane.' }, { status: 503 })
     }
+    const siteOrigin = new URL(siteUrl).origin
     const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: '2022-11-15' as Stripe.LatestApiVersion })
 
     // Pre-create customer with name so webhook can set full_name immediately
@@ -53,8 +54,8 @@ export async function POST(req: NextRequest) {
       subscription_data: {
         trial_period_days: 7,
       },
-      success_url: `${siteUrl}/join/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${siteUrl}/join`,
+      success_url: `${siteOrigin}/join/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${siteOrigin}/join`,
       allow_promotion_codes: true,
       billing_address_collection: 'auto',
     })

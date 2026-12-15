@@ -1,16 +1,25 @@
 import Stripe from 'stripe'
 
 const t = {
-  bg:'#080810', surface:'#0f0f1a', border:'#252538',
-  teal:'#00c9b1', text:'#eeeef8', textMuted:'#8888a8', textDim:'#8888a8',
+  bg:'var(--bg)', surface:'var(--surface)', border:'var(--border)',
+  teal:'var(--teal)', tealDim:'var(--teal-dim)', orange:'var(--orange)',
+  text:'var(--text)', textMuted:'var(--text-muted)', textDim:'var(--text-dim)',
 }
+
+const steps = [
+  ['Accept your invite', 'Follow the link in the email to set your password.'],
+  ['Complete your onboarding', 'Share your goals, schedule, and training experience so Shane can build your plan.'],
+  ['Explore the app', 'Take a look around your dashboard and message Coach Shane anytime.'],
+]
 
 export const dynamic = 'force-dynamic'
 
 export default async function JoinSuccess({ searchParams }: {
-  searchParams: Promise<{ session_id?: string | string[] }>
+  searchParams: Promise<{ session_id?: string | string[], source?: string | string[] }>
 }) {
-  const { session_id: sessionId } = await searchParams
+  const { session_id: sessionId, source } = await searchParams
+  // The direct link shows instructions without confirming a payment.
+  const directInvite = source === 'direct' && sessionId === undefined
   let confirmed = false
   let trialEnd: string | null = null
   const hasSession = typeof sessionId === 'string' && sessionId.length <= 255 && /^cs_(?:live|test)_[A-Za-z0-9]+$/.test(sessionId)
@@ -32,42 +41,63 @@ export default async function JoinSuccess({ searchParams }: {
     }
   }
 
+  const showSteps = confirmed || directInvite
   return (
-    <>
-      <style>{`*{box-sizing:border-box;margin:0;padding:0;}body{background:#080810;}`}</style>
-      <div style={{ minHeight:'100vh', background:t.bg, fontFamily:"'DM Sans',sans-serif", color:t.text, display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}>
-        <div style={{ maxWidth:480, width:'100%', textAlign:'center' }}>
-          <div style={{ fontSize:64, marginBottom:20 }} aria-hidden="true">{confirmed ? '🎉' : '💪'}</div>
-          <h1 style={{ fontSize:28, fontWeight:900, background:'linear-gradient(135deg,#00c9b1,#f5a623)', WebkitBackgroundClip:'text', WebkitTextFillColor:'transparent', marginBottom:12, lineHeight:1.2 }}>
-            {confirmed ? 'Checkout confirmed' : 'Check your signup status'}
-          </h1>
-          <p style={{ fontSize:15, color:t.textMuted, lineHeight:1.7, marginBottom:32 }}>
-            {confirmed
-              ? 'Your checkout is complete. New members will receive an email to set their password. If you already have an SRG Fit account, sign in with your usual password.'
-              : 'We could not confirm a completed checkout from this link. If you just paid, do not pay again. Refresh this page or contact Shane for help.'}
-          </p>
-
-          {confirmed && <div style={{ background:t.surface, border:`1px solid ${t.border}`, borderRadius:16, padding:24, marginBottom:24, textAlign:'left' }}>
-            <div style={{ fontSize:13, fontWeight:800, marginBottom:14, color:t.teal }}>What happens next</div>
-            {[
-              'New here? Check your email and use the setup link to create your password.',
-              'Coach Shane will reach out to set up your program.',
-              ...(trialEnd ? [`Your trial ends ${trialEnd} (Eastern Time). You can cancel before then in Billing.`] : []),
-            ].map((text, index) => (
-              <div key={text} style={{ display:'flex', gap:12, alignItems:'flex-start', marginBottom:12 }}>
-                <div style={{ width:24, height:24, borderRadius:'50%', background:'linear-gradient(135deg,#00c9b1,#f5a623)', display:'flex', alignItems:'center', justifyContent:'center', fontSize:11, fontWeight:900, color:'#000', flexShrink:0 }}>{index + 1}</div>
-                <div style={{ fontSize:13, color:t.textMuted, lineHeight:1.5, paddingTop:3 }}>{text}</div>
-              </div>
-            ))}
-          </div>}
-
-          <a href="/login" style={{ display:'block', padding:14, marginBottom:24, borderRadius:12, background:t.teal, color:'#080810', fontWeight:800, textDecoration:'none' }}>Sign in to SRG Fit</a>
-          <div style={{ fontSize:13, color:t.textDim }}>
-            Questions? Email <a href="mailto:shane@srgfit.training" style={{ color:t.teal, textDecoration:'none' }}>shane@srgfit.training</a>
+    <div style={{ minHeight:'100svh', background:t.bg, color:t.text, display:'grid', placeItems:'center', padding:'32px 20px' }}>
+      <div style={{ maxWidth:480, width:'100%', textAlign:'center', lineHeight:1.55 }}>
+        {showSteps && (
+          <div aria-hidden="true" style={{ display:'grid', placeItems:'center', width:64, height:64, margin:'0 auto 16px', borderRadius:20, background:t.tealDim, color:t.teal }}>
+            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="7" width="30" height="22" rx="4" />
+              <path d="m4 10 12 9a3.4 3.4 0 0 0 4 0l12-9" />
+              <circle cx="31" cy="8" r="4.5" fill={t.orange} stroke={t.surface} />
+            </svg>
           </div>
-          <div style={{ marginTop:24, fontSize:11, color:t.textDim }}>Be Kind to Yourself &amp; Stay Awesome 💪</div>
-        </div>
+        )}
+        <p style={{ fontSize:15, color:t.teal, fontWeight:700, marginBottom:6 }}>
+          {confirmed ? 'Checkout confirmed 🎉' : directInvite ? 'Welcome to SRG Fit 🎉' : 'SRG Fit 💪'}
+        </p>
+        <h1 style={{ fontSize:32, fontWeight:900, lineHeight:1.2, letterSpacing:'-0.03em', marginBottom:12 }}>
+          {showSteps ? 'Check your inbox' : 'Check your signup status'}
+        </h1>
+        {showSteps ? (
+          <>
+            <p style={{ fontSize:16, maxWidth:400, margin:'0 auto' }}>
+              {confirmed && 'New to SRG Fit? '}You&apos;ll receive an email from <strong style={{ color:t.teal }}>Coach Shane</strong> with your invite to the SRG Fit app.
+            </p>
+            <ol style={{ display:'grid', gap:18, background:t.surface, border:'1px solid '+t.border, borderRadius:18, padding:20, margin:'24px 0 20px', textAlign:'left' }}>
+              {steps.map(([title, detail], index) => (
+                <li key={title} style={{ display:'flex', gap:14 }}>
+                  <span aria-hidden="true" style={{ display:'grid', placeItems:'center', width:30, height:30, borderRadius:'50%', background:t.tealDim, color:t.teal, fontWeight:800, flexShrink:0 }}>
+                    {index + 1}
+                  </span>
+                  <div>
+                    <h2 style={{ fontWeight:800, fontSize:16, marginBottom:2 }}>{title}</h2>
+                    <p style={{ fontSize:14, color:t.textMuted }}>{detail}</p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+            {trialEnd && (
+              <p style={{ fontSize:14, marginBottom:16 }}>
+                Your trial ends <strong>{trialEnd} (Eastern Time)</strong>. You can cancel before then in Billing.
+              </p>
+            )}
+          </>
+        ) : (
+          <p style={{ marginBottom:20 }}>
+            We could not confirm a completed checkout from this link. If you just paid, do not pay again. Refresh this page or contact Shane for help.
+          </p>
+        )}
+        <p style={{ fontSize:14, color:t.textDim }}>
+          {showSteps ? 'No email yet? Check your spam or junk folder. ' : 'Questions? '}
+          <a href="mailto:shane@srgfit.training" style={{ color:t.teal, textDecoration:'underline', whiteSpace:'nowrap' }}>Email Coach Shane</a>
+        </p>
+        <p style={{ fontSize:14, marginTop:14 }}>
+          Already have an account? <a href="/login" style={{ color:t.teal, fontWeight:700, textDecoration:'underline' }}>Sign in</a>
+        </p>
+        <p style={{ marginTop:24, fontSize:12, color:t.textDim }}>Be Kind to Yourself &amp; Stay Awesome 💪</p>
       </div>
-    </>
+    </div>
   )
 }

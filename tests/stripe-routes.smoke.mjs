@@ -364,7 +364,9 @@ function textContent(node) {
   return node?.props ? textContent(node.props.children) : ''
 }
 
-for (const [name, sessionId, session, confirmed] of [
+for (const [name, sessionId, session, confirmed, source, expectSteps = confirmed] of [
+  ['direct invite signup', undefined, null, false, 'direct', true],
+  ['direct flag with invalid checkout', 'not-a-checkout', null, false, 'direct'],
   ['direct visit', undefined, null, false],
   ['invalid session identifier', 'not-a-checkout', null, false],
   ['expired checkout', 'cs_test_123', { mode: 'subscription', status: 'expired', payment_status: 'unpaid' }, false],
@@ -376,10 +378,18 @@ for (const [name, sessionId, session, confirmed] of [
   class Stripe { checkout = { sessions: { retrieve: async () => { retrieved += 1; return session } } } }
   const jsx = (type, props) => ({ type, props })
   const page = loadFile('src/app/join/success/page.tsx', { stripe: Stripe, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' } }).default
-  const output = textContent(await page({ searchParams: Promise.resolve({ session_id: sessionId }) }))
+  const output = textContent(await page({ searchParams: Promise.resolve({ session_id: sessionId, source }) }))
   assert.equal(output.includes('Checkout confirmed'), confirmed)
   assert.equal(retrieved, session ? 1 : 0)
-  if (!confirmed) assert.match(output, /do not pay again/)
+  assert.equal(output.includes('Your trial ends'), Boolean(session?.subscription?.trial_end))
+  if (expectSteps) {
+    assert.match(output, /Check your inbox.*email from\s+Coach Shane.*Accept your invite.*set your password.*onboarding.*Explore the app/)
+    assert.match(output, /spam or junk/)
+    assert.doesNotMatch(output, /do not pay again/)
+  } else {
+    assert.match(output, /do not pay again/)
+    assert.doesNotMatch(output, /Check your inbox/)
+  }
 })
 
 function publicCheckoutRoute(options = {}) {
@@ -396,7 +406,7 @@ function publicCheckoutRoute(options = {}) {
   }
   const { POST } = loadFile('src/app/api/stripe/checkout/route.ts', {
     'next/server': next, stripe: Stripe, '@/lib/invite-utils': { normalizeInviteEmail },
-  }, { process: { env: { ...environment, ...options.environment } } })
+  }, { URL, process: { env: { ...environment, ...options.environment } } })
   return { POST, customers, sessions, initialized: () => initialized }
 }
 
@@ -428,6 +438,26 @@ await test('checkout normalizes identity and uses the configured return address'
   assert.equal(route.sessions[0].subscription_data.trial_period_days, 7)
   assert.deepEqual(route.sessions[0].line_items, [{ price: 'price-weekly', quantity: 1 }])
 })
+
+await test('checkout returns to the signup page even when the configured site URL contains a login path', async () => {
+  const route = publicCheckoutRoute({ environment: { NEXT_PUBLIC_SITE_URL: 'https://srgfit.example/login?from=site' } })
+  assert.equal((await route.POST(request({ priceId: 'price-monthly' }))).status, 200)
+  assert.equal(route.sessions[0].success_url, 'https://srgfit.example/join/success?session_id={CHECKOUT_SESSION_ID}')
+  assert.equal(route.sessions[0].cancel_url, 'https://srgfit.example/join')
+})
+
+for (const [file, handler] of [['src/middleware.ts', 'middleware'], ['proxy.ts', 'proxy']]) {
+  await test(`Stripe return shows setup instructions without relying on a session in ${handler}`, async () => {
+    const route = loadFile(file, {
+      'next/server': { NextResponse: { next: () => 'show page' } },
+      '@supabase/ssr': { createServerClient() { throw new Error('Unexpected session lookup') } },
+    })[handler]
+    const { POST, sessions } = publicCheckoutRoute()
+    await POST(request({ priceId: 'price-weekly' }))
+    const url = sessions[0].success_url.replace('{CHECKOUT_SESSION_ID}', 'cs_test_123')
+    assert.equal(await route({ url, nextUrl: new URL(url) }), 'show page')
+  })
+}
 
 await test('checkout still allows Stripe to collect identity when it is not provided', async () => {
   const route = publicCheckoutRoute()

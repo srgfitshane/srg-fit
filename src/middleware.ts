@@ -4,6 +4,9 @@ import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 
 export async function middleware(request: NextRequest) {
+  // Checkout returns before a new client signs in. The page verifies Stripe itself.
+  if (request.nextUrl.pathname === '/join/success') return NextResponse.next()
+
   let supabaseResponse = NextResponse.next({ request })
 
   const supabase = createServerClient(
