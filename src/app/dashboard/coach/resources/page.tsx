@@ -1,5 +1,7 @@
 'use client'
 import { useState, useEffect, useRef } from 'react'
+import RecipeEditor from '@/components/coach/RecipeEditor'
+import { readNutrition, recipeSummary, type RecipeItem } from '@/lib/recipes'
 import { createClient } from '@/lib/supabase-browser'
 import { useRouter } from 'next/navigation'
 import { resolveSignedMediaUrl } from '@/lib/media'
@@ -30,6 +32,7 @@ type Group = {
 type Item = {
   id: string; group_id: string | null; title: string
   description?: string | null; content_type: string
+  metadata?:RecipeItem['metadata']
   file_url?: string | null; file_path?: string | null
   duration?: string | null; difficulty: string
   tags?: string[] | null; workout_exercises?: any[] | null
@@ -55,29 +58,26 @@ export default function CoachResourcesPage() {
   const [gForm, setGForm] = useState({ name:'', icon:'💪', color:'#00c9b1', parent_id: null as string|null })
   const [iForm, setIForm] = useState({ title:'', description:'', content_type:'pdf', file_url:'', duration:'', difficulty:'beginner', tags:'', workout_exercises:'', estimated_duration:'' })
 
-  const [recipeMode,setRecipeMode] = useState(false)
-  const [recipeLink,setRecipeLink] = useState('')
-  const [pdfPages,setPdfPages] = useState('')
-  const [importing,setImporting] = useState(false)
+  const [recipeEditor,setRecipeEditor]=useState<{groupId:string;editing?:Item;pdf?:Item}|null>(null)
   const [itemError,setItemError] = useState('')
   const [restored,setRestored] = useState(false)
   const draftKey = (item:any) => `resource-draft:${coachId}:${item.id || 'new-'+item.group_id}`
   const draftRef = useRef('')
-  const busy = importing || saving || uploading
+  const busy = saving || uploading
 
   useEffect(()=>{ void load() },[])
 
   useEffect(()=>{
     if (!itemModal || !coachId || !draftRef.current) return
-    const value = JSON.stringify({ iForm, recipeMode, recipeLink, pdfPages })
+    const value = JSON.stringify({ iForm })
     try {
       if (value===draftRef.current) localStorage.removeItem(draftKey(itemModal))
       else localStorage.setItem(draftKey(itemModal),value)
     } catch { /* Browser storage unavailable */ }
-  },[itemModal,coachId,iForm,recipeMode,recipeLink,pdfPages])
+  },[itemModal,coachId,iForm])
 
-  const showItem = (item:any, form:typeof iForm, recipe:boolean, restore=true) => {
-    draftRef.current = JSON.stringify({ iForm:form, recipeMode:recipe, recipeLink:'', pdfPages:'' })
+  const showItem = (item:any, form:typeof iForm, restore=true) => {
+    draftRef.current = JSON.stringify({ iForm:form })
     let draft
     try {
       if (restore) draft = JSON.parse(localStorage.getItem(draftKey(item)) || 'null')
@@ -85,49 +85,8 @@ export default function CoachResourcesPage() {
     } catch { /* Browser storage unavailable */ }
     setRestored(!!draft?.iForm)
     setItemError('')
-    setRecipeLink(draft?.recipeLink || '')
-    setPdfPages(draft?.pdfPages || '')
-    setRecipeMode(draft?.recipeMode ?? recipe)
     setIForm(draft?.iForm || form)
     setItemModal(item)
-  }
-
-  const importRecipe = async (file?:File) => {
-    if (busy) return
-    if ((iForm.title.trim() || iForm.description.trim()) && !confirm('Replace the current title and recipe text with the import?')) return
-    setImporting(true)
-    setItemError('')
-    try {
-      let title:string, description:string
-      if (file) {
-        if (file.size > 50*1024*1024) throw new Error('Choose a PDF under 50 MB.')
-        const range = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(pdfPages.trim())
-        const first = Number(range?.[1]), last = Number(range?.[2] || first)
-        if (pdfPages.trim() && (!first || last<first || last-first>9)) throw new Error('Enter one page or up to 10 consecutive pages, such as 4-5.')
-        const { PDFParse } = await import('pdf-parse')
-        PDFParse.setWorker(new URL('pdfjs-dist/legacy/build/pdf.worker.min.mjs',import.meta.url).toString())
-        const parser = new PDFParse({data:new Uint8Array(await file.arrayBuffer())})
-        try {
-          const result = await parser.getText({pageJoiner:'', ...(first ? {partial:Array.from({length:last-first+1},(_,i)=>first+i)} : {first:10})})
-          if (!first && result.total>10) throw new Error(`This PDF has ${result.total} pages. Enter the recipe page range and select the PDF again.`)
-          if (last>result.total) throw new Error(`This PDF only has ${result.total} pages.`)
-          const text = result.pages.map(page=>page.text.trim()).join('\n\n').trim()
-          if (!text || text.length>40000) throw new Error('Choose pages with selectable recipe text or paste one recipe below. Scanned images need OCR first.')
-          const lines = text.split(/\r?\n/)
-          title = lines.length>1 && lines[0].length<=120 ? lines.shift()! : file.name.replace(/\.pdf$/i,'')
-          description = lines.join('\n').trim()
-          setRecipeLink('')
-        } finally { await parser.destroy() }
-      } else {
-        const response = await fetch('/api/recipes/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:recipeLink.trim()})})
-        const result = await response.json()
-        if (!response.ok || !result.title || !result.description) throw new Error(result.error || 'Could not read the recipe.')
-        title = result.title
-        description = result.description
-      }
-      setIForm(prev=>({...prev,title,description}))
-    } catch (error:any) { setItemError(error.message || 'Could not import this recipe.') }
-    finally { setImporting(false) }
   }
 
   const load = async () => {
@@ -193,11 +152,10 @@ export default function CoachResourcesPage() {
   }
 
   const saveItem = async () => {
-    if (busy || !iForm.title.trim() || (recipeMode && !iForm.description.trim())) return
+    if (busy || !iForm.title.trim()) return
     setItemError('')
     setSaving(true)
     const tagArr = iForm.tags ? iForm.tags.split(',').map((s:string)=>s.trim()).filter(Boolean) : []
-    if (recipeMode && !tagArr.includes('recipe')) tagArr.unshift('recipe')
     const payload: any = {
       coach_id:coachId, group_id: itemModal?.group_id || activeGroup,
       title:iForm.title, description:iForm.description||null,
@@ -253,11 +211,15 @@ export default function CoachResourcesPage() {
     setGForm({ name:g.name, icon:g.icon||'📁', color:g.color||'#00c9b1', parent_id:g.parent_id })
     setGroupModal(g)
   }
-  const openNewItem = (groupId:string, recipe=false, restore=true) => {
-    showItem({group_id:groupId}, { title:'', description:'', content_type:recipe?'article':'pdf', file_url:'', duration:'', difficulty:'beginner', tags:recipe?'recipe':'', workout_exercises:'', estimated_duration:'' }, recipe, restore)
+  const openNewItem = (groupId:string, restore=true) => {
+    showItem({group_id:groupId}, { title:'', description:'', content_type:'pdf', file_url:'', duration:'', difficulty:'beginner', tags:'', workout_exercises:'', estimated_duration:'' }, restore)
   }
   const openEditItem = (item:Item, restore=true) => {
-    showItem(item,{ title:item.title, description:item.description||'', content_type:item.content_type, file_url:item.file_path||'', duration:item.duration||'', difficulty:item.difficulty||'beginner', tags:(item.tags||[]).join(', '), workout_exercises:item.workout_exercises?.map((e:any)=>e.name+(e.prescription?' - '+e.prescription:'')).join('\n')||'', estimated_duration:item.estimated_duration||'' },item.content_type==='article' && !!item.tags?.includes('recipe'),restore)
+    if (item.content_type==='article' && item.tags?.includes('recipe') && item.group_id) {
+      setRecipeEditor({groupId:item.group_id,editing:item})
+      return
+    }
+    showItem(item,{ title:item.title, description:item.description||'', content_type:item.content_type, file_url:item.file_path||'', duration:item.duration||'', difficulty:item.difficulty||'beginner', tags:(item.tags||[]).join(', '), workout_exercises:item.workout_exercises?.map((e:any)=>e.name+(e.prescription?' - '+e.prescription:'')).join('\n')||'', estimated_duration:item.estimated_duration||'' },restore)
   }
 
   const importButton: React.CSSProperties = { marginLeft:6, padding:'9px 13px', fontSize:13, color:t.teal, background:t.tealDim, border:'1px solid '+t.teal+'60', borderRadius:9, fontWeight:700, cursor:'pointer' }
@@ -420,14 +382,14 @@ export default function CoachResourcesPage() {
                 {itemsFor(activeParent!).length > 0 && (
                   <div>
                     <div style={{ fontSize:11, fontWeight:800, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.07em', marginBottom:10 }}>General Items</div>
-                    <ItemList items={itemsFor(activeParent!)} t={t} onEdit={openEditItem} onDelete={deleteItem} onAdd={()=>openNewItem(activeParent!)} />
+                    <ItemList items={itemsFor(activeParent!)} t={t} onEdit={openEditItem} onImport={pdf=>setRecipeEditor({groupId:pdf.group_id!,pdf})} onDelete={deleteItem} onAdd={()=>openNewItem(activeParent!)} />
                   </div>
                 )}
                 <button onClick={()=>openNewItem(activeParent!)}
                   style={{ marginTop:16, background:t.teal, border:'none', borderRadius:9, padding:'9px 18px', fontSize:12, fontWeight:800, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                   + Add Item to {activeParentData?.name}
                 </button>
-                <button onClick={()=>openNewItem(activeParent!,true)} style={importButton}>Import recipe</button>
+                <button onClick={()=>setRecipeEditor({groupId:activeParent!})} style={importButton}>Import recipe</button>
               </div>
             ) : (
               /* Subfolder view — items */
@@ -447,13 +409,13 @@ export default function CoachResourcesPage() {
                     style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:9, padding:'7px 12px', fontSize:12, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", width:180 }}/>
                   <button onClick={()=>openEditGroup(activeGroupData!)} style={{ background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:8, padding:'7px 10px', fontSize:11, fontWeight:700, color:t.textDim, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>Edit</button>
                   <button onClick={()=>deleteGroup(activeGroup)} style={{ background:t.redDim, border:'1px solid '+t.red+'40', borderRadius:8, padding:'7px 10px', fontSize:11, fontWeight:700, color:t.red, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>Delete</button>
-                  <button onClick={()=>openNewItem(activeGroup,true)} style={importButton}>Import recipe</button>
+                  <button onClick={()=>setRecipeEditor({groupId:activeGroup})} style={importButton}>Import recipe</button>
                   <button onClick={()=>openNewItem(activeGroup)}
                     style={{ background:'linear-gradient(135deg,'+t.teal+','+t.teal+'cc)', border:'none', borderRadius:9, padding:'8px 16px', fontSize:12, fontWeight:800, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                     + Add Item
                   </button>
                 </div>
-                <ItemList items={displayItems} t={t} onEdit={openEditItem} onDelete={deleteItem} onAdd={()=>openNewItem(activeGroup)} />
+                <ItemList items={displayItems} t={t} onEdit={openEditItem} onImport={pdf=>setRecipeEditor({groupId:pdf.group_id!,pdf})} onDelete={deleteItem} onAdd={()=>openNewItem(activeGroup)} />
               </div>
             )}
           </div>
@@ -504,38 +466,29 @@ export default function CoachResourcesPage() {
         </div>
       )}
 
+      {recipeEditor && <RecipeEditor coachId={coachId} groupId={recipeEditor.groupId}
+        folder={groups.find(g=>g.id===recipeEditor.groupId)?.name || 'Resources'}
+        recipes={itemsFor(recipeEditor.groupId).filter(i=>i.tags?.includes('recipe'))}
+        editing={recipeEditor.editing} pdf={recipeEditor.pdf}
+        onClose={()=>setRecipeEditor(null)} onSaved={()=>{setRecipeEditor(null);void load()}} />}
+
       {/* Item Modal */}
       {itemModal !== null && (
         <div style={{ position:'fixed', inset:0, background:'#000a', display:'flex', alignItems:'center', justifyContent:'center', zIndex:100, padding:20 }} onClick={()=>{if(!busy)setItemModal(null)}}>
-          <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.orange, borderRadius:20, padding:22, width:'100%', maxWidth:recipeMode?740:520, maxHeight:'90vh', overflowY:'auto' }}>
-            <div style={{ fontWeight:800, fontSize:16, marginBottom:20 }}>{recipeMode ? 'Recipe · '+groups.find(g=>g.id===itemModal.group_id)?.name : itemModal?.id ? 'Edit Resource' : 'Add Resource'}</div>
+          <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.orange, borderRadius:20, padding:22, width:'100%', maxWidth:520, maxHeight:'90vh', overflowY:'auto' }}>
+            <div style={{ fontWeight:800, fontSize:16, marginBottom:20 }}>{itemModal?.id ? 'Edit Resource' : 'Add Resource'}</div>
             {restored && <div style={{ color:t.orange, fontSize:13, marginBottom:12 }}>Unsaved draft restored.
-              <button disabled={busy} style={importButton} onClick={()=>{if(confirm('Discard this draft?')) itemModal.id ? openEditItem(itemModal,false) : openNewItem(itemModal.group_id,recipeMode,false)}}>Discard draft</button>
+              <button disabled={busy} style={importButton} onClick={()=>{if(confirm('Discard this draft?')) itemModal.id ? openEditItem(itemModal,false) : openNewItem(itemModal.group_id,false)}}>Discard draft</button>
             </div>}
             <fieldset disabled={busy} style={{ border:0, padding:0, margin:0, minWidth:0, display:'flex', flexDirection:'column', gap:14 }}>
-              {recipeMode && <div style={{ background:t.bg, borderRadius:12, padding:14, display:'grid', gap:12 }}>
-                <div style={{ color:t.textDim, fontSize:13, lineHeight:1.6 }}>Use a public recipe page, choose a text PDF or paste a recipe below. Check servings, ingredients and directions before sharing. Only the saved text goes into client Resources.</div>
-                <div style={{ display:'flex', gap:6 }}>
-                  <input type="url" value={recipeLink} maxLength={2048} onChange={e=>setRecipeLink(e.target.value)} placeholder="https://… recipe page" aria-label="Recipe link" style={{ ...inp, minWidth:0, flex:1, fontSize:16 }} />
-                  <button disabled={!recipeLink.trim()} onClick={()=>importRecipe()} style={{ ...importButton, opacity:recipeLink.trim()?1:0.55 }}>Import link</button>
-                </div>
-                <div style={{ display:'flex', alignItems:'center', gap:6, flexWrap:'wrap' }}>
-                  <input value={pdfPages} aria-label="PDF pages" onChange={e=>setPdfPages(e.target.value)} placeholder="PDF pages, e.g. 4 or 4-5" style={{ ...inp, flex:'1 1 175px', minWidth:0, fontSize:16 }} />
-                  <button onClick={()=>fileInputRef.current?.click()} style={importButton}>Choose PDF</button>
-                  <input ref={fileInputRef} type="file" hidden accept="application/pdf,.pdf"
-                    onChange={e=>{const file=e.target.files?.[0]; e.target.value=''; if(file) void importRecipe(file)}} />
-                </div>
-                {importing && <span role="status" style={{ fontSize:13, color:t.teal }}>Reading recipe…</span>}
-              </div>}
               <div>
                 <label style={{ fontSize:11, fontWeight:700, color:t.textMuted, display:'block', marginBottom:5, textTransform:'uppercase' }}>Title *</label>
-                <input value={iForm.title} onChange={e=>setIForm(p=>({...p,title:e.target.value}))} placeholder={recipeMode?"Recipe name":"Resource title..."} style={{ ...inp, fontSize:16 }}/>
+                <input value={iForm.title} onChange={e=>setIForm(p=>({...p,title:e.target.value}))} placeholder="Resource title..." style={{ ...inp, fontSize:16 }}/>
               </div>
               <div>
-                <label style={{ fontSize:11, fontWeight:700, color:t.textMuted, display:'block', marginBottom:5, textTransform:'uppercase' }}>{recipeMode?'Recipe text':'Description'}</label>
-                <textarea value={iForm.description} onChange={e=>setIForm(p=>({...p,description:e.target.value}))} rows={recipeMode?12:3} placeholder={recipeMode?'Add ingredients and directions…':'Brief description…'} style={{...inp,fontSize:16,lineHeight:1.55,resize:'vertical' as const}}/>
+                <label style={{ fontSize:11, fontWeight:700, color:t.textMuted, display:'block', marginBottom:5, textTransform:'uppercase' }}>Description</label>
+                <textarea value={iForm.description} onChange={e=>setIForm(p=>({...p,description:e.target.value}))} rows={3} placeholder="Brief description…" style={{...inp,fontSize:16,lineHeight:1.55,resize:'vertical' as const}}/>
               </div>
-              {!recipeMode && <>
               <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12 }}>
                 <div>
                   <label style={{ fontSize:11, fontWeight:700, color:t.textMuted, display:'block', marginBottom:5, textTransform:'uppercase' }}>Type</label>
@@ -560,7 +513,6 @@ export default function CoachResourcesPage() {
                 </div>
                 <input value={iForm.file_url} onChange={e=>setIForm(p=>({...p,file_url:e.target.value}))} placeholder="...or paste a URL (YouTube, Google Drive, etc.)" style={inp}/>
               </div>
-              </>}
               <div>
                 <label style={{ fontSize:11, fontWeight:700, color:t.textMuted, display:'block', marginBottom:5, textTransform:'uppercase' }}>Tags (comma separated)</label>
                 <input value={iForm.tags} onChange={e=>setIForm(p=>({...p,tags:e.target.value}))} placeholder="protein, easy, 30 min" style={inp}/>
@@ -569,9 +521,9 @@ export default function CoachResourcesPage() {
             {itemError && <div role="alert" style={{ color:t.red, fontSize:14, marginTop:12 }}>{itemError}</div>}
             <div style={{ display:'flex', gap:10, marginTop:20 }}>
               <button disabled={busy} onClick={()=>setItemModal(null)} style={{ flex:1, background:'transparent', border:'1px solid '+t.border, borderRadius:9, padding:'10px', fontSize:13, fontWeight:700, color:t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>Cancel</button>
-              <button onClick={saveItem} disabled={busy||!iForm.title.trim()||(recipeMode&&!iForm.description.trim())}
+              <button onClick={saveItem} disabled={busy||!iForm.title.trim()}
                 style={{ flex:2, background:'linear-gradient(135deg,'+t.teal+','+t.teal+'cc)', border:'none', borderRadius:9, padding:'10px', fontSize:13, fontWeight:800, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif", opacity:saving||!iForm.title.trim()?0.5:1 }}>
-                {saving ? 'Saving...' : recipeMode ? 'Save recipe to Resources' : itemModal?.id ? 'Save Changes' : 'Add Resource'}
+                {saving ? 'Saving...' : itemModal?.id ? 'Save Changes' : 'Add Resource'}
               </button>
             </div>
           </div>
@@ -582,7 +534,7 @@ export default function CoachResourcesPage() {
 }
 
 // ── Shared item list component ────────────────────────────────────────────
-function ItemList({ items, t, onEdit, onDelete, onAdd }: { items: Item[], t: any, onEdit:(i:Item)=>void, onDelete:(id:string)=>void, onAdd:()=>void }) {
+function ItemList({ items, t, onEdit, onDelete, onAdd, onImport }: { onImport:(i:Item)=>void, items: Item[], t: any, onEdit:(i:Item)=>void, onDelete:(id:string)=>void, onAdd:()=>void }) {
   if (items.length === 0) return (
     <div style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:14, padding:'48px 20px', textAlign:'center' }}>
       <div style={{ fontSize:32, marginBottom:10 }}>📭</div>
@@ -595,6 +547,7 @@ function ItemList({ items, t, onEdit, onDelete, onAdd }: { items: Item[], t: any
     <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
       {items.map(item => {
         const tm = TYPE_META[item.content_type] || TYPE_META.article
+        const facts=readNutrition(item.metadata?.recipe)
         return (
           <div key={item.id} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:14, padding:'14px 16px', display:'flex', gap:12, alignItems:'flex-start' }}>
             <div style={{ width:40, height:40, borderRadius:10, background:tm.color+'18', border:'1px solid '+tm.color+'30', display:'flex', alignItems:'center', justifyContent:'center', fontSize:18, flexShrink:0 }}>
@@ -606,6 +559,7 @@ function ItemList({ items, t, onEdit, onDelete, onAdd }: { items: Item[], t: any
                 <span style={{ fontSize:10, fontWeight:700, padding:'2px 8px', borderRadius:20, background:tm.color+'18', color:tm.color }}>{item.content_type==='article' && item.tags?.includes('recipe') ? 'Recipe' : tm.label}</span>
                 {item.duration && <span style={{ fontSize:10, color:t.textMuted, background:t.surfaceHigh, padding:'2px 7px', borderRadius:20 }}>⏱ {item.duration}</span>}
               </div>
+              {facts && <div style={{fontSize:13,lineHeight:1.6,color:t.textDim,marginBottom:6}}>{facts.serving_size} · {recipeSummary(facts)}</div>}
               {item.description && (item.content_type==='article' && item.tags?.includes('recipe') ?
                   <details style={{fontSize:14,lineHeight:1.65,marginBottom:8}}>
                     <summary style={{color:t.teal,fontSize:13,fontWeight:700,cursor:'pointer'}}>View recipe</summary>
@@ -625,6 +579,8 @@ function ItemList({ items, t, onEdit, onDelete, onAdd }: { items: Item[], t: any
                   → Open Resource ↗
                 </a>
               )}
+              {item.file_url && item.group_id && item.content_type==='pdf' && <button onClick={()=>onImport(item)}
+                style={{background:t.tealDim,border:'1px solid '+t.teal+'40',borderRadius:7,padding:'6px 10px',fontSize:12,color:t.teal,marginLeft:10,cursor:'pointer'}}>Import as recipe</button>}
             </div>
             <div style={{ display:'flex', gap:6, flexShrink:0 }}>
               <button onClick={()=>onEdit(item)} style={{ background:t.tealDim, border:'1px solid '+t.teal+'40', borderRadius:7, padding:'5px 10px', fontSize:11, fontWeight:700, color:t.teal, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>Edit</button>

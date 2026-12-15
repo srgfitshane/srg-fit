@@ -4,6 +4,7 @@ import { createClient } from '@/lib/supabase-browser'
 import { useRouter } from 'next/navigation'
 import ClientBottomNav from '@/components/client/ClientBottomNav'
 import { alpha } from '@/lib/theme'
+import { readNutrition, recipeSummary, type RecipeItem } from '@/lib/recipes'
 import { localDateStr } from '@/lib/date'
 
 const t = {
@@ -22,11 +23,32 @@ const TYPE_META: Record<string,{icon:string,label:string,color:string}> = {
 }
 
 type Group = { id:string; name:string; color:string; icon?:string|null; parent_id?:string|null }
-type Item  = { id:string; group_id:string|null; title:string; description?:string|null; content_type:string; difficulty?:string|null; duration?:string|null; estimated_duration?:string|null; file_url?:string|null; tags?:string[]|null; workout_exercises?:any[]|null }
+type Item  = { metadata?:RecipeItem['metadata']; id:string; group_id:string|null; title:string; description?:string|null; content_type:string; difficulty?:string|null; duration?:string|null; estimated_duration?:string|null; file_url?:string|null; tags?:string[]|null; workout_exercises?:any[]|null }
+
+function RecipeDetails({item,canLog,showMacros}:{item:Item;canLog:boolean;showMacros:boolean}) {
+  const nutrition=readNutrition(item.metadata?.recipe)
+  return <div style={{marginBottom:10}}>
+    {nutrition && <div style={{fontSize:13,color:t.textDim,lineHeight:1.6,marginBottom:8}}>
+      {nutrition.servings && <>Makes {nutrition.servings} · </>}{nutrition.serving_size}
+      {showMacros && <div style={{color:t.text,fontWeight:600}}>{recipeSummary(nutrition)}</div>}
+    </div>}
+    <details style={{fontSize:14,lineHeight:1.65,marginBottom:8}}>
+      <summary style={{color:t.teal,fontSize:13,fontWeight:700,cursor:'pointer'}}>View recipe</summary>
+      <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',marginTop:10,color:t.text}}>{item.description}</div>
+    </details>
+    {canLog && nutrition && <a href={`/dashboard/client?tab=nutrition&recipe=${encodeURIComponent(item.id)}`}
+      style={{display:'inline-block',fontSize:13,fontWeight:800,color:t.text,padding:'10px 14px',background:alpha(t.teal,15),border:'1px solid '+alpha(t.teal,50),borderRadius:10,textDecoration:'none'}}>
+      Add to nutrition log →
+    </a>}
+  </div>
+}
 
 export default function ClientResourcesPage() {
   const supabase = useMemo(() => createClient(), [])
   const router   = useRouter()
+  const [canLog,setCanLog]=useState(false)
+  const [showMacros,setShowMacros]=useState(false)
+  const [resourceError,setResourceError]=useState('')
   const [groups,       setGroups]       = useState<Group[]>([])
   const [items,        setItems]        = useState<Item[]>([])
   const [loading,      setLoading]      = useState(true)
@@ -64,12 +86,15 @@ export default function ClientResourcesPage() {
       void (async () => {
         const { data:{ user } } = await supabase.auth.getUser()
         if (!user){ router.push('/login'); return }
-        const { data:clientData } = await supabase.from('clients').select('coach_id').eq('profile_id',user.id).single<{coach_id:string|null}>()
+        const { data:clientData } = await supabase.from('clients').select('coach_id,show_nutrition,show_macros').eq('profile_id',user.id).single()
         if (!clientData?.coach_id){ setIsCoach(true); setLoading(false); return }
-        const [{ data:gs },{ data:is }] = await Promise.all([
+        setCanLog(clientData.show_nutrition!==false)
+        setShowMacros(clientData.show_macros!==false)
+        const [{ data:gs, error:groupError },{ data:is, error:itemError }] = await Promise.all([
           supabase.from('content_groups').select('id,name,color,icon,parent_id').eq('coach_id',clientData.coach_id).order('order_index'),
-          supabase.from('content_items').select('id,group_id,title,description,content_type,difficulty,duration,estimated_duration,file_url,tags,workout_exercises').eq('coach_id',clientData.coach_id).order('created_at'),
+          supabase.from('content_items').select('id,group_id,title,description,content_type,difficulty,duration,estimated_duration,file_url,tags,metadata,workout_exercises').eq('coach_id',clientData.coach_id).order('created_at'),
         ])
+        if (groupError || itemError) { setResourceError('Could not load Resources. Refresh and try again.');setLoading(false);return }
         setGroups(gs||[])
         // Bucket is public — getPublicUrl is synchronous, no network calls needed
         const resolved = (is||[]).map((item: any) => {
@@ -107,6 +132,7 @@ export default function ClientResourcesPage() {
   const activeParentData = activeParent ? groups.find(g=>g.id===activeParent) : null
   const activeGroupData  = activeGroup  ? groups.find(g=>g.id===activeGroup)  : null
 
+  if (resourceError) return <div role="alert" style={{color:t.text,padding:24}}>{resourceError}</div>
   if (loading) return (
     <div style={{background:t.bg,minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',fontFamily:"'DM Sans',sans-serif",color:t.teal,fontSize:14,fontWeight:700}}>Loading...</div>
   )
@@ -230,10 +256,7 @@ export default function ClientResourcesPage() {
                                   {(item.duration||item.estimated_duration) && <span style={{fontSize:10,color:t.textMuted,background:t.surfaceHigh,padding:'2px 7px',borderRadius:20}}>⏱ {item.estimated_duration||item.duration}</span>}
                                 </div>
                                 {item.description && (item.content_type==='article' && item.tags?.includes('recipe') ?
-                  <details style={{fontSize:14,lineHeight:1.65,marginBottom:8}}>
-                    <summary style={{color:t.teal,fontSize:13,fontWeight:700,cursor:'pointer'}}>View recipe</summary>
-                    <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',marginTop:10,color:t.text}}>{item.description}</div>
-                  </details> :
+                  <RecipeDetails item={item} canLog={canLog} showMacros={showMacros}/> :
                   <div style={{fontSize:12,color:t.textDim,lineHeight:1.5,marginBottom:6}}>{item.description}</div>)}
                                 {(item.tags||[]).length > 0 && (
                                   <div style={{display:'flex',flexWrap:'wrap' as const,gap:4,marginBottom:8}}>
@@ -278,10 +301,7 @@ export default function ClientResourcesPage() {
                               {(item.duration||item.estimated_duration) && <span style={{fontSize:10,color:t.textMuted,background:t.surfaceHigh,padding:'2px 7px',borderRadius:20}}>⏱ {item.estimated_duration||item.duration}</span>}
                             </div>
                             {item.description && (item.content_type==='article' && item.tags?.includes('recipe') ?
-                  <details style={{fontSize:14,lineHeight:1.65,marginBottom:8}}>
-                    <summary style={{color:t.teal,fontSize:13,fontWeight:700,cursor:'pointer'}}>View recipe</summary>
-                    <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',marginTop:10,color:t.text}}>{item.description}</div>
-                  </details> :
+                  <RecipeDetails item={item} canLog={canLog} showMacros={showMacros}/> :
                   <div style={{fontSize:12,color:t.textDim,lineHeight:1.5,marginBottom:6}}>{item.description}</div>)}
                             {item.file_url && (
                               <a href={item.file_url} target="_blank" rel="noreferrer"

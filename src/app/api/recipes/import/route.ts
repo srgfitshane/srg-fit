@@ -1,3 +1,4 @@
+import { detectNutrition } from '@/lib/recipes'
 import { resolve4 } from 'node:dns/promises'
 import { get } from 'node:https'
 import { BlockList, isIP } from 'node:net'
@@ -88,10 +89,10 @@ function extractRecipe(html:string, source:string) {
           return value && ['Serving size','Calories','Protein','Carbs','Fat','Fiber'][i]+': '+value
         }).filter(Boolean).join('  ·  ')
       const description = [details, 'Ingredients\n'+ingredients.map(s=>'• '+s).join('\n'),
-        'Method\n'+method.map((s,i)=>`${i+1}. ${s}`).join('\n'), nutrition && 'Nutrition from source\n'+nutrition, 'Source: '+source]
+        'Method\n'+method.map((s,i)=>`${i+1}. ${s}`).join('\n'), 'Source: '+source]
         .filter(Boolean).join('\n\n')
       if (description.length>40000 || title.length>500) continue
-      return { title, description }
+      return { title, description, nutrition:detectNutrition(details+'\nNutrition: '+nutrition), sourceNutrition:nutrition }
     }
   }
   return null

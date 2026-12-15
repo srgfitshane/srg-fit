@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { createClient } from '@/lib/supabase-browser'
 import { resolveSignedMediaUrl } from '@/lib/media'
 import { alpha } from '@/lib/theme'
+import { recipeFood, recipeSummary, type RecipeItem } from '@/lib/recipes'
 import { enqueueFoodEntry, flushFoodQueue, pendingFoodForDate, pendingFoodCount, removeQueuedFoodEntry } from '@/lib/food-offline-queue'
 import { toastInfo, toastSuccess } from '@/components/ui/Toast'
 
@@ -66,6 +67,7 @@ type NutritionPlan = {
 
 type NutritionDailyLog = {
   id: string
+  log_date: string
   total_calories?: number | null
   total_protein?: number | null
   total_carbs?: number | null
@@ -181,6 +183,14 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
   const [lastSavedLabel,  setLastSavedLabel]  = useState('')   // e.g. "Chicken Breast → Lunch"
   const [returnMode,      setReturnMode]      = useState<AddMode>('search') // where Add More goes back to
   const [selectedDate,    setSelectedDate]    = useState(() => (initialDate && /^\d{4}-\d{2}-\d{2}$/.test(initialDate)) ? initialDate : today)
+  const [recipeId,setRecipeId]=useState(()=>typeof window==='undefined' ? null : new URLSearchParams(window.location.search).get('recipe'))
+  const [recipes,setRecipes]=useState<RecipeItem[]>([])
+  const [recipeError,setRecipeError]=useState('')
+  const [recipeLoading,setRecipeLoading]=useState(false)
+  const [recipeLimit,setRecipeLimit]=useState(5)
+  const [recipeOnly,setRecipeOnly]=useState(false)
+  const [saveError,setSaveError]=useState('')
+  const [savedOffline,setSavedOffline]=useState(false)
   const [searchQ,         setSearchQ]         = useState('')
   const [searchResults,   setSearchResults]   = useState<SearchResult[]>([])
   const [searching,       setSearching]       = useState(false)
@@ -198,7 +208,8 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
   const [editingEntry,    setEditingEntry]    = useState<string|null>(null)
   const [editServings,    setEditServings]    = useState(1)
   const [editServingsStr, setEditServingsStr] = useState('1')
-  useEffect(() => { setPendingServingsStr(String(pendingServings)) }, [pendingServings])
+  useEffect(() => { setPendingServingsStr(String(pendingServings)) }, [pendingServings,pendingFood])
+  const validPortion = /^\d*(?:\.\d{1,2})?$/.test(pendingServingsStr) && Number(pendingServingsStr)>0 && Number(pendingServingsStr)===pendingServings
   useEffect(() => { setEditServingsStr(String(editServings)) }, [editServings])
   const [savedFoods,      setSavedFoods]      = useState<SavedFood[]>([])
   // Previous day's entries grouped by meal — powers the one-tap "same as
@@ -231,6 +242,69 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
   // Offline queue state — mirrors the workout logger's banner
   const [isOffline,       setIsOffline]       = useState(false)
   const [queuedFoodCount, setQueuedFoodCount] = useState(0)
+
+  const coachId=clientRecord?.coach_id
+  const wantRecipes=!!recipeId || addMode==='search'
+  const loadedFor=useRef('')
+  const pickRecipe=useCallback((item:RecipeItem)=>{
+    const food=recipeFood(item)
+    if (!food) return
+    setAddMode('search')
+    setPendingServings(1)
+    setPendingFood(food)
+    setSaveError('')
+  },[])
+
+  // Only the resource id travels in the URL. Read the reviewed serving values
+  // from this client's coach, then use the normal meal and portion chooser.
+  useEffect(()=>{
+    if (!wantRecipes) { loadedFor.current='';return }
+    if (!coachId || loadedFor.current===coachId) return
+    let cancelled=false
+    setRecipeError('')
+    setRecipeLoading(true)
+    void (async()=>{
+      try {
+        const catalog:RecipeItem[]=[]
+        for(let offset=0; ;offset+=500) {
+          const {data,error}=await supabase.from('content_items').select('id,title,tags,metadata')
+            .eq('coach_id',coachId).eq('content_type','article').contains('tags',['recipe'])
+            .order('title').order('id').range(offset,offset+499)
+          if (cancelled) return
+          if (error || !data) throw new Error('Could not load coach recipes. Reopen Search to retry.')
+          catalog.push(...data.filter(r=>recipeFood(r)))
+          if (data.length<500) break
+        }
+        setRecipes(catalog)
+        if (recipeId) {
+          const recipe=catalog.find(r=>r.id===recipeId)
+          if (recipe) pickRecipe(recipe)
+          else setRecipeError('This recipe is no longer available. Search for another recipe.')
+        }
+      } catch(err:any) {
+        if (!cancelled) { setRecipes([]);setRecipeError(err.message) }
+      } finally {
+        if (!cancelled) {
+          loadedFor.current=coachId
+          setRecipeLoading(false)
+          if (recipeId) {
+            const url=new URL(window.location.href)
+            url.searchParams.delete('recipe')
+            window.history.replaceState(window.history.state,'',url.pathname+url.search+url.hash)
+            setAddMode('search')
+            setRecipeId(null)
+          }
+        }
+      }
+    })()
+    return ()=>{cancelled=true}
+  },[coachId,wantRecipes,recipeId,supabase,pickRecipe])
+
+  const searchTerms=searchQ.toLowerCase().trim().split(/\s+/)
+  const recipeMatches=recipes.filter(r=>{
+    const words=[r.title,...(r.tags||[])].join(' ').toLowerCase()
+    return searchTerms.every(word=>words.includes(word))
+  })
 
   const loadData = useCallback(async () => {
     if (!clientRecord?.id) return
@@ -283,11 +357,11 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
             ? food.serving_size.replace(/^\d+(\.\d+)?x\s+/, '')
             : food.serving_size,
           // Normalise calories/macros back to per-serving-unit values
-          calories:  food.serving_qty && food.serving_qty > 1 && food.calories  != null ? Math.round(food.calories  / food.serving_qty * 10) / 10 : food.calories,
-          protein_g: food.serving_qty && food.serving_qty > 1 && food.protein_g != null ? Math.round(food.protein_g / food.serving_qty * 10) / 10 : food.protein_g,
-          carbs_g:   food.serving_qty && food.serving_qty > 1 && food.carbs_g   != null ? Math.round(food.carbs_g   / food.serving_qty * 10) / 10 : food.carbs_g,
-          fat_g:     food.serving_qty && food.serving_qty > 1 && food.fat_g     != null ? Math.round(food.fat_g     / food.serving_qty * 10) / 10 : food.fat_g,
-          fiber_g:   food.serving_qty && food.serving_qty > 1 && food.fiber_g   != null ? Math.round(food.fiber_g   / food.serving_qty * 10) / 10 : food.fiber_g,
+          calories:  food.serving_qty && food.serving_qty > 0 && food.serving_qty !== 1 && food.calories  != null ? Math.round(food.calories  / food.serving_qty * 10) / 10 : food.calories,
+          protein_g: food.serving_qty && food.serving_qty > 0 && food.serving_qty !== 1 && food.protein_g != null ? Math.round(food.protein_g / food.serving_qty * 10) / 10 : food.protein_g,
+          carbs_g:   food.serving_qty && food.serving_qty > 0 && food.serving_qty !== 1 && food.carbs_g   != null ? Math.round(food.carbs_g   / food.serving_qty * 10) / 10 : food.carbs_g,
+          fat_g:     food.serving_qty && food.serving_qty > 0 && food.serving_qty !== 1 && food.fat_g     != null ? Math.round(food.fat_g     / food.serving_qty * 10) / 10 : food.fat_g,
+          fiber_g:   food.serving_qty && food.serving_qty > 0 && food.serving_qty !== 1 && food.fiber_g   != null ? Math.round(food.fiber_g   / food.serving_qty * 10) / 10 : food.fiber_g,
         }))
       )
     }
@@ -358,18 +432,24 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
 
   async function ensureLog() {
     if (!clientRecord) return null
-    if (log) return log
+    if (log && log.log_date===selectedDate) return log
     const { data: newLog, error } = await supabase.from('nutrition_daily_logs').upsert({
       client_id: clientRecord.id, coach_id: clientRecord.coach_id,
       plan_id: plan?.id || null, log_date: selectedDate,
     }, { onConflict: 'client_id,log_date' }).select().single()
-    if (error) { console.error('ensureLog error:', error.message, error.code, error.details); return null }
+    if (error) {
+      if (!error.code && /fetch|network|offline/i.test(error.message)) throw error
+      console.error('ensureLog error:', error.message, error.code, error.details)
+      return null
+    }
     setLog(newLog); return newLog
   }
 
   async function commitEntry(meal_time: string) {
-    if (!pendingFood) return
-    if (!clientRecord) return
+    if (!pendingFood || saving || (pendingFood.source!=='photo' && !validPortion)) return
+    if (!clientRecord) { setSaveError('Session expired. Refresh before logging.');return }
+    setSaveError('')
+    setSavedOffline(false)
     setSaving(true)
     let succeeded = false
     const s = pendingServings
@@ -391,7 +471,8 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
       fiber_g:   !isPhoto && pendingFood.fiber_g   != null ? Math.round(pendingFood.fiber_g   * s * 10) / 10 : null,
       logged_at: new Date().toISOString(),
     }
-    const markSaved = () => {
+    const markSaved = (offline=false) => {
+      setSavedOffline(offline)
       succeeded = true
       const mealLabel = MEAL_LABELS.find(m => m.id === meal_time)?.label || meal_time
       setLastSavedLabel(`${pendingFood.food_name} → ${mealLabel}`)
@@ -402,7 +483,7 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
         addMode === 'saved' ? 'saved' : 'search'
       )
     }
-    // Save failed (offline OR server error) — park in localStorage, show
+    // Offline or network interruption — park in localStorage, show
     // the entry as pending in the list, and let the 'online' flush land it.
     // Same optimistic pattern as the workout logger's logSet.
     const queueEntry = () => {
@@ -413,11 +494,15 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
         log_date:  selectedDate,
         payload:   entryBody,
       })
+      if (!pendingFoodForDate(clientRecord.id,selectedDate).some(item=>item.client_uid===queued.client_uid)) {
+        setSaveError('Could not store this entry offline. Reconnect and try again.')
+        return
+      }
       setQueuedFoodCount(pendingFoodCount())
       // photo_url stays null in the optimistic row — it's a raw storage
       // path, unsignable offline; the real signed entry arrives post-flush
       setEntries(prev => [...prev, { ...(entryBody as unknown as FoodEntry), id: queued.client_uid, pending: true, photo_url: null }])
-      markSaved()
+      markSaved(true)
       toastInfo('Saved offline — will sync when you reconnect', 4000)
     }
     try {
@@ -425,25 +510,30 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
       if (typeof navigator !== 'undefined' && navigator.onLine === false) { queueEntry(); return }
       const currentLog = await ensureLog()
       if (!currentLog?.id) {
-        console.error('commitEntry: ensureLog returned null — queueing')
-        queueEntry(); return
+        setSaveError('Could not open the daily log. Refresh your session and try again.')
+        return
       }
       const { data: saved, error } = await supabase.from('food_entries')
         .insert({ daily_log_id: currentLog.id, ...entryBody }).select().single()
       if (error || !saved) {
-        if (error) console.error('food_entries insert error:', error.message)
-        queueEntry(); return
+        if (error && !error.code && /fetch|network|offline/i.test(error.message)) { queueEntry();return }
+        setSaveError('Could not log this food. '+(error?.message || 'Check your connection and try again.'))
+        return
       }
       markSaved()
       const fresh = await supabase.from('food_entries').select('calories,protein_g,carbs_g,fat_g,fiber_g').eq('daily_log_id', currentLog.id)
-      await recalcTotals(currentLog.id, fresh.data || [])
+      if (fresh.error || !fresh.data) toastInfo('Food logged. Could not refresh daily totals.',5000)
+      else await recalcTotals(currentLog.id, fresh.data)
       await loadData()
     } catch (e) {
       console.error('commitEntry exception:', e)
-      // Threw before the insert resolved — queue it. If the row DID land
+      // Queue network interruptions only. If the row DID land
       // and something after the insert threw, succeeded is already true
       // (and even a lost-ack queue would be deduped on logged_at at flush).
-      if (!succeeded) queueEntry()
+      if (!succeeded) {
+        if (navigator.onLine===false || /fetch|network|offline/i.test(String((e as Error)?.message))) queueEntry()
+        else setSaveError('Could not confirm this entry. Check your food log before trying again.')
+      }
     }
     finally {
       if (succeeded) {
@@ -536,15 +626,16 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
       total_fat:      acc.total_fat      + (e.fat_g     || 0),
       total_fiber:    acc.total_fiber    + (e.fiber_g   || 0),
     }), { total_calories:0, total_protein:0, total_carbs:0, total_fat:0, total_fiber:0 })
-    const { data: updated } = await supabase.from('nutrition_daily_logs').update(totals).eq('id', logId).select().single()
-    if (updated) setLog(updated)
+    const { data: updated, error } = await supabase.from('nutrition_daily_logs').update(totals).eq('id', logId).select().single()
+    if (error || !updated) { toastInfo('Daily totals could not be saved. Check the food log before retrying.',5000);return }
+    setLog(updated)
   }
 
   // ── Search ────────────────────────────────────────────────────────────────
   function handleSearchInput(val: string) {
-    setSearchQ(val); setSearchError('')
+    setSearchQ(val); setSearchError(''); setRecipeLimit(recipeOnly?20:5)
     if (searchTimer.current) clearTimeout(searchTimer.current)
-    if (!val.trim()) { setSearchResults([]); return }
+    if (recipeOnly || !val.trim()) { setSearchResults([]); return }
     searchTimer.current = setTimeout(() => doSearch(val), 350)
   }
 
@@ -867,6 +958,7 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
 
   function resetAdd() {
     stopCamera()
+    setRecipeOnly(false);setRecipeLimit(5);setSaveError('')
     setAddMode('none'); setSearchQ(''); setSearchResults([]); setSearchError('')
     setBarcodeVal(''); setBarcodeErr('')
     setPhotoCaption(''); setPhotoPreviewUrl(null); setPhotoStorageUrl(null); setPhotoErr('')
@@ -877,7 +969,7 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
     <div style={{ paddingBottom:80 }}>
       {/* Date bar */}
       <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:18 }}>
-        <input type="date" value={selectedDate} onChange={e=>setSelectedDate(e.target.value)}
+        <input type="date" value={selectedDate} disabled={saving} onChange={e=>{if (e.target.value) setSelectedDate(e.target.value)}}
           style={{ background:t.surfaceHigh, border:`1px solid ${t.border}`, borderRadius:9, padding:'7px 12px', color:t.text, fontSize:13, fontFamily:"'DM Sans',sans-serif" }}/>
         {selectedDate !== today && <button onClick={()=>setSelectedDate(today)} style={{ background:'none', border:`1px solid ${t.border}`, borderRadius:8, padding:'6px 12px', fontSize:12, color:t.textDim, cursor:'pointer' }}>Today</button>}
         {plan && <span style={{ fontSize:12, color:t.teal, marginLeft:'auto' }}>📋 {plan.name}</span>}
@@ -933,7 +1025,8 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
         )}
 
         {/* Add food buttons */}
-        {addMode === 'none' && !pendingFood && (
+        {recipeId && <p role="status" style={{color:t.teal}}>Opening recipe…</p>}
+        {addMode === 'none' && !pendingFood && !recipeId && (
           <div style={{ marginBottom:20 }}>
             <div style={{ fontSize:13, fontWeight:800, color:t.textDim, marginBottom:10 }}>Add food to {selectedDate===today?'Today':selectedDate}</div>
             <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:8, marginBottom:8 }}>
@@ -948,7 +1041,12 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
                 </button>
               ))}
             </div>
-            <div style={{ display:'grid', gridTemplateColumns:'repeat(2,1fr)', gap:8 }}>
+            <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:8 }}>
+              <button onClick={()=>{setRecipeOnly(true);setRecipeLimit(20);setAddMode('search')}}
+                style={{background:t.surface,border:'1px solid '+alpha(t.teal,50),borderRadius:14,padding:'14px 8px',cursor:'pointer',display:'grid',gap:5,justifyItems:'center'}}>
+                <span style={{fontSize:22}}>🥗</span>
+                <span style={{fontSize:11,fontWeight:700,color:t.teal}}>Recipes</span>
+              </button>
               {([
                 {mode:'barcode' as AddMode, icon:'🔢', label:'Barcode'},
                 {mode:'image'   as AddMode, icon:'📸', label:'Photo'},
@@ -980,10 +1078,27 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
         {addMode==='search' && !pendingFood && (
           <div style={{ background:t.surface, border:`1px solid ${t.border}`, borderRadius:16, padding:16, marginBottom:16 }}>
             <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:12 }}>
-              <span style={{ fontSize:15, fontWeight:800 }}>🔍 Search Foods</span>
+              <span style={{ fontSize:15, fontWeight:800 }}>{recipeOnly?'🥗 Coach recipes':'🔍 Search foods & recipes'}</span>
               <button onClick={resetAdd} style={{ marginLeft:'auto', background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:20 }}>x</button>
             </div>
-            <input value={searchQ} onChange={e=>handleSearchInput(e.target.value)} placeholder="e.g. chicken breast, greek yogurt..." autoFocus style={{ ...inp, marginBottom:10 }}/>
+            <input value={searchQ} onChange={e=>handleSearchInput(e.target.value)} placeholder={recipeOnly?'Search recipes or tags…':'Search foods or coach recipes…'} autoFocus style={{ ...inp, marginBottom:10 }}/>
+            {recipeError && <div role="alert" style={{color:t.orange,fontSize:13,paddingBlock:8}}>{recipeError}</div>}
+            {recipeLoading && <div style={{color:t.textDim,fontSize:13,paddingBlock:8}}>Loading recipes…</div>}
+            {!recipeLoading && !recipeError && recipeOnly && !recipeMatches.length && (
+              <div style={{color:t.textDim,fontSize:13,paddingBlock:8}}>{searchQ?'No matching recipes.':'Your coach hasn’t added any recipes yet.'}</div>
+            )}
+            {recipeMatches.length>0 && !recipeError && <div style={{marginBottom:12}}>
+              <div style={{fontSize:12,fontWeight:800,color:t.teal,marginBottom:8}}>Coach recipes · {recipeMatches.length}</div>
+              {recipeMatches.slice(0,recipeLimit).map(recipe=>{
+                const food=recipeFood(recipe)!
+                return <button key={recipe.id} onClick={()=>pickRecipe(recipe)} style={{display:'block',width:'100%',textAlign:'left',cursor:'pointer',borderRadius:10,border:'1px solid '+alpha(t.teal,36),background:alpha(t.teal,7),padding:12,marginBottom:6,color:t.text}}>
+                  <strong style={{fontSize:14}}>{recipe.title}</strong>
+                  <div style={{fontSize:12,color:t.textDim,lineHeight:1.6,marginTop:4}}>{food.serving_size}{clientRecord?.show_macros!==false && ' · '+recipeSummary(food)}</div>
+                </button>
+              })}
+              {recipeMatches.length>recipeLimit && <button onClick={()=>setRecipeLimit(n=>n+20)} style={{background:'none',border:0,padding:8,color:t.teal,cursor:'pointer'}}>More recipes</button>}
+            </div>}
+            {!recipeOnly && <>
             {searching && <div style={{ fontSize:12, color:t.textMuted, textAlign:'center' as const, padding:'8px 0' }}>Searching...</div>}
             {searchError && <div style={{ fontSize:12, color:t.orange, marginBottom:8 }}>{searchError}</div>}
             {searchResults.map((food) => {
@@ -1014,7 +1129,8 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
                 )
               }
             })}
-            {!searching && searchQ.length>1 && searchResults.length===0 && <div style={{ fontSize:12, color:t.textMuted, textAlign:'center', padding:'8px 0' }}>No results — try Quick Add</div>}
+            {!recipeLoading && !searching && searchQ.length>1 && searchResults.length===0 && !recipeMatches.length && <div style={{ fontSize:12, color:t.textMuted, textAlign:'center', padding:'8px 0' }}>No results — try Quick Add</div>}
+            </>}
           </div>
         )}
 
@@ -1178,7 +1294,7 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
             <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:16 }}>
               <div style={{ width:32, height:32, borderRadius:'50%', background:t.teal+'20', border:`1px solid ${t.teal}40`, display:'flex', alignItems:'center', justifyContent:'center', fontSize:16, flexShrink:0 }}>✓</div>
               <div>
-                <div style={{ fontSize:13, fontWeight:800, color:t.teal }}>Logged!</div>
+                <div style={{ fontSize:13, fontWeight:800, color:t.teal }}>{savedOffline?'Saved offline · Sync pending':'Logged!'}</div>
                 <div style={{ fontSize:12, color:t.textMuted }}>{lastSavedLabel}</div>
               </div>
             </div>
@@ -1244,18 +1360,20 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
               <div style={{ display:'flex', alignItems:'center', gap:12, background:t.surfaceHigh, border:`1px solid ${t.border}`, borderRadius:10, padding:'10px 14px', marginBottom:12 }}>
                 <div style={{ flex:1 }}>
                   <div style={{ fontSize:10, color:t.textMuted, marginBottom:2 }}>SERVINGS</div>
-                  <div style={{ fontSize:13, fontWeight:700, color:t.teal }}>
-                    {pendingFood.calories != null ? `${Math.round(pendingFood.calories * pendingServings)} kcal` : '—'}
-                    {pendingFood.protein_g != null ? ` · ${Math.round(pendingFood.protein_g * pendingServings * 10)/10}g P` : ''}
-                  </div>
+                  {clientRecord?.show_macros!==false && <div style={{fontSize:13,fontWeight:700,color:t.teal,lineHeight:1.5}}>
+                    {pendingFood.source==='template' && pendingFood.calories!=null && pendingFood.protein_g!=null && pendingFood.carbs_g!=null && pendingFood.fat_g!=null
+                      ? recipeSummary({calories:pendingFood.calories,protein_g:pendingFood.protein_g,carbs_g:pendingFood.carbs_g,fat_g:pendingFood.fat_g,fiber_g:pendingFood.fiber_g??null},pendingServings)
+                      : <>{pendingFood.calories!=null ? Math.round(pendingFood.calories*pendingServings)+' kcal' : '—'}
+                        {pendingFood.protein_g!=null ? ' · '+Math.round(pendingFood.protein_g*pendingServings*10)/10+'g P' : ''}</>}
+                  </div>}
                   <div style={{ fontSize:11, color:t.textMuted }}>{pendingServings}x {pendingFood.serving_size}</div>
                 </div>
                 <div style={{ display:'flex', alignItems:'center', background:t.surface, border:`1px solid ${t.border}`, borderRadius:10, overflow:'hidden' }}>
                   <button onClick={()=>setPendingServings(s=>Math.max(0.25, Math.round((s-0.25)*100)/100))}
                     style={{ background:'none', border:'none', color:t.text, cursor:'pointer', fontSize:18, fontWeight:700, padding:'8px 14px', lineHeight:1 }}>−</button>
                   <input value={pendingServingsStr} inputMode="decimal" aria-label="Servings"
-                    onChange={e=>{ const raw=e.target.value; setPendingServingsStr(raw); const v=parseFloat(raw); if(Number.isFinite(v)&&v>0) setPendingServings(Math.round(v*100)/100) }}
-                    onBlur={()=>{ const v=parseFloat(pendingServingsStr); if(!Number.isFinite(v)||v<=0) setPendingServingsStr(String(pendingServings)) }}
+                    onChange={e=>{ const raw=e.target.value; setPendingServingsStr(raw); const v=parseFloat(raw); if(Number.isFinite(v)&&v>=0.01 && /^\d*(?:\.\d{1,2})?$/.test(raw)) setPendingServings(v) }}
+                    onBlur={()=>{ if (validPortion) setPendingServingsStr(String(pendingServings)) }}
                     style={{ width:52, background:'none', border:'none', outline:'none', fontSize:14, fontWeight:800, color:t.teal, textAlign:'center' as const, fontFamily:'inherit', padding:0 }} />
                   <button onClick={()=>setPendingServings(s=>Math.round((s+0.25)*100)/100)}
                     style={{ background:'none', border:'none', color:t.text, cursor:'pointer', fontSize:18, fontWeight:700, padding:'8px 14px', lineHeight:1 }}>+</button>
@@ -1263,17 +1381,19 @@ export default function NutritionTab({ clientRecord, supabase, t, initialDate }:
               </div>
             )}
 
+            {pendingFood.source!=='photo' && !validPortion && <p style={{fontSize:13,color:t.orange,marginBottom:8}}>Enter a positive serving amount with up to two decimal places.</p>}
+            {saveError && <div role="alert" style={{color:t.orange,marginBottom:12,fontSize:13}}>{saveError}</div>}
             <div style={{ fontSize:12, fontWeight:700, color:t.textDim, marginBottom:10 }}>Which meal is this?</div>
             <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:8, marginBottom:12 }}>
               {MEAL_LABELS.map(m=>(
-                <button key={m.id} onClick={()=>commitEntry(m.id)} disabled={saving}
+                <button key={m.id} onClick={()=>commitEntry(m.id)} disabled={saving || (pendingFood.source!=='photo' && !validPortion)}
                   style={{ background:t.surfaceHigh, border:`1px solid ${t.border}`, borderRadius:12, padding:'12px 8px', cursor:'pointer', display:'flex', flexDirection:'column', alignItems:'center', gap:4, opacity:saving?0.6:1 }}>
                   <span style={{ fontSize:20 }}>{m.icon}</span>
                   <span style={{ fontSize:11, fontWeight:700, color:t.textDim }}>{m.label}</span>
                 </button>
               ))}
             </div>
-            <button onClick={()=>{ setPendingFood(null); setPendingServings(1) }}
+            <button disabled={saving} onClick={()=>{ setSaveError('');setPendingFood(null); setPendingServings(1) }}
               style={{ background:'none', border:`1px solid ${t.border}`, borderRadius:9, padding:'8px 16px', fontSize:12, color:t.textMuted, cursor:'pointer' }}>← Back</button>
           </div>
         )}
