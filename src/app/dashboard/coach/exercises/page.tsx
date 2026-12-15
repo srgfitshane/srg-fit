@@ -71,6 +71,11 @@ export default function ExerciseLibrary() {
   const loadRequest = useRef(0)
   const [search,    setSearch]      = useState('')
   const [filterMuscle,  setFilterMuscle]  = useState('all')
+  const [layout, setLayout] = useState<'list'|'grid'>('list')
+  const [filterEquipment, setFilterEquipment] = useState('all')
+  useEffect(()=>{
+    try { if (localStorage.getItem('coach-library-layout')==='grid') setLayout('grid') } catch {}
+  },[])
   const [filterPattern, setFilterPattern] = useState('all')
   const [filterVideo,   setFilterVideo]   = useState<'all'|'has'|'missing'>('all')
   const [filterDetail,  setFilterDetail]  = useState<'all'|'missing'>('all')
@@ -125,7 +130,7 @@ export default function ExerciseLibrary() {
       setCoachId(user.id)
       const { data, error } = await supabase.rpc('get_coach_exercise_library', {
         p_search: search, p_muscle: filterMuscle, p_pattern: filterPattern,
-        p_video: filterVideo, p_detail: filterDetail,
+        p_video: filterVideo, p_detail: filterDetail, p_equipment: filterEquipment,
         p_offset: (page - 1) * PAGE_SIZE, p_limit: PAGE_SIZE,
       })
       if (request !== loadRequest.current) return
@@ -144,7 +149,7 @@ export default function ExerciseLibrary() {
     } finally {
       if (request === loadRequest.current) setLoading(false)
     }
-  }, [supabase, router, search, filterMuscle, filterPattern, filterVideo, filterDetail, page])
+  }, [supabase, router, search, filterMuscle, filterPattern, filterVideo, filterDetail, filterEquipment, page])
 
   useEffect(() => {
     if (refreshBlocked) { setLoading(false); return }
@@ -326,12 +331,12 @@ export default function ExerciseLibrary() {
       <div style={{background:t.bg,minHeight:'100vh',fontFamily:"'DM Sans',sans-serif",color:t.text}}>
 
         {/* Top bar */}
-        <div style={{background:t.surface,borderBottom:'1px solid '+t.border,padding:'0 24px',display:'flex',alignItems:'center',height:60,gap:12}}>
+        <div style={{background:t.surface,borderBottom:'1px solid '+t.border,padding:'12px 20px',display:'flex',flexWrap:'wrap',alignItems:'center',minHeight:60,gap:12}}>
           <button onClick={()=>router.push('/dashboard/coach')} style={{background:'none',border:'none',color:t.textMuted,cursor:'pointer',fontSize:13,fontWeight:600,fontFamily:"'DM Sans',sans-serif"}}>← Back</button>
           <div style={{width:1,height:28,background:t.border}}/>
           <div style={{fontSize:14,fontWeight:800}}>Exercise Library</div>
-          <div style={{fontSize:12,color:t.textMuted}}>
-            {stats.withVideo}/{stats.total} videos · {stats.withMuscles}/{stats.total} muscles · {stats.withPattern}/{stats.total} patterns
+          <div title={`${stats.withMuscles} with muscles · ${stats.withPattern} with movement patterns`} style={{fontSize:12,color:t.textDim}}>
+            {stats.total.toLocaleString()} exercises · {stats.withVideo.toLocaleString()} demos
           </div>
           <div style={{flex:1}}/>
           <button onClick={()=>router.push('/dashboard/coach/admin/enrich')}
@@ -353,6 +358,11 @@ export default function ExerciseLibrary() {
             <option value="all">All Muscles</option>
             {MUSCLES.map(m=><option key={m} value={m}>{m}</option>)}
           </select>
+          <select disabled={refreshBlocked} aria-label="Filter by equipment" value={filterEquipment} onChange={e=>{setFilterEquipment(e.target.value);setPage(1)}}
+            style={{background:t.surfaceHigh,border:'1px solid '+t.border,borderRadius:9,padding:'7px 10px',fontSize:13,color:filterEquipment!=='all'?t.teal:t.textDim}}>
+            <option value="all">All equipment</option>
+            {[...EQUIPMENT,'Mat'].map(eq=><option key={eq}>{eq}</option>)}
+          </select>
           <select disabled={refreshBlocked} aria-label="Filter by movement pattern" value={filterPattern} onChange={e=>{setFilterPattern(e.target.value);setPage(1)}}
             style={{background:t.surfaceHigh,border:'1px solid '+t.border,borderRadius:9,padding:'7px 10px',fontSize:12,color:filterPattern!=='all'?t.purple:t.textMuted,outline:'none',fontFamily:"'DM Sans',sans-serif"}}>
             <option value="all">All Patterns</option>
@@ -369,9 +379,17 @@ export default function ExerciseLibrary() {
             <option value="all">All Detail</option>
             <option value="missing">Needs Detail</option>
           </select>
+          <div style={{display:'flex',gap:4}}>
+            {(['list','grid'] as const).map(mode=>
+              <button key={mode} aria-pressed={mode===layout}
+                onClick={()=>{setLayout(mode);try{localStorage.setItem('coach-library-layout',mode)}catch{}}}
+                style={{background:layout===mode?t.tealDim:t.surfaceHigh,color:layout===mode?t.teal:t.textDim,border:'1px solid '+(layout===mode?t.teal:t.border),fontSize:13,fontWeight:700,borderRadius:8,padding:'7px 12px',cursor:'pointer'}}>
+                {mode==='grid'?'Grid':'List'}
+              </button>)}
+          </div>
           <span aria-live="polite" style={{fontSize:12,color:t.textMuted}}>{loading ? 'Searching...' : loadError ? 'Unable to load' : `${total ? (page-1)*PAGE_SIZE+1 : 0}–${Math.min(page*PAGE_SIZE,total)} of ${total}`}</span>
-          {(search||filterMuscle!=='all'||filterPattern!=='all'||filterVideo!=='all'||filterDetail!=='all') && (
-            <button disabled={refreshBlocked} onClick={()=>{setSearch('');setFilterMuscle('all');setFilterPattern('all');setFilterVideo('all');setFilterDetail('all');setPage(1)}}
+          {(search||filterEquipment!=='all'||filterMuscle!=='all'||filterPattern!=='all'||filterVideo!=='all'||filterDetail!=='all') && (
+            <button disabled={refreshBlocked} onClick={()=>{setSearch('');setFilterEquipment('all');setFilterMuscle('all');setFilterPattern('all');setFilterVideo('all');setFilterDetail('all');setPage(1)}}
               style={{background:'none',border:'none',color:t.textMuted,cursor:'pointer',fontSize:12,fontFamily:"'DM Sans',sans-serif"}}>✕ Clear</button>
           )}
         </div>
@@ -397,9 +415,9 @@ export default function ExerciseLibrary() {
             </div>
           ) : (
             <>
-            <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(320px,1fr))',gap:12}}>
+            <div style={{display:'grid',gridTemplateColumns:layout==='grid'?'repeat(auto-fill,minmax(min(100%,325px),1fr))':'minmax(0,1fr)',gap:layout==='grid'?14:6,alignItems:'start'}}>
               {exercises.map(ex => (
-                <ExerciseCard key={ex.id} ex={ex}
+                <ExerciseCard key={ex.id} ex={ex} layout={layout}
                   isEditing={editingId===ex.id}
                   isUploading={uploading===ex.id}
                   onEdit={()=>{if(!saveLock.current){setSaveError(null);setEditingId(editingId===ex.id?null:ex.id)}}}
@@ -593,7 +611,8 @@ export default function ExerciseLibrary() {
 }
 
 // ── ExerciseCard ──────────────────────────────────────────────────────────
-function ExerciseCard({ ex, isEditing, isUploading, onEdit, onSave, onUpload, onUploadFemale, onDelete, onDuplicate, saving, coachId, t }: any) {
+function ExerciseCard({ ex, layout, isEditing, isUploading, onEdit, onSave, onUpload, onUploadFemale, onDelete, onDuplicate, saving, coachId, t }: any) {
+  const [expanded,setExpanded] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [videoGender, setVideoGender] = useState<'male'|'female'>('male')
 
@@ -667,12 +686,36 @@ function ExerciseCard({ ex, isEditing, isUploading, onEdit, onSave, onUpload, on
   const hasDetail = ex.muscles?.length > 0 && ex.movement_pattern
   const needsWork = !ex.video_url || !hasDetail || !ex.cues
 
+  const grid = layout==='grid'
+  const equipment = ex.equipment_list?.length ? ex.equipment_list.join(' · ') : ex.equipment
+  const image = ex.thumbnail_url || ex.image_url
+  const demo = ex.video_url || ex.video_url_female
+  const action = { background:t.surfaceHigh, color:t.textDim, padding:'7px 10px', border:'1px solid '+t.border, borderRadius:8, fontSize:12, fontWeight:700, cursor:'pointer' }
   return (
-    <div style={{background:t.surface,border:'1px solid '+(isEditing?t.teal+'60':needsWork?t.border:t.border),borderRadius:14,overflow:'hidden',transition:'border-color .15s'}}>
-
-      {/* Status strip */}
-      <div style={{height:3,background:isEditing?t.teal:ex.video_url&&hasDetail&&ex.cues?t.green:`linear-gradient(90deg,${ex.video_url?t.green:t.red}40,${hasDetail?t.green:t.orange}40,${ex.cues?t.green:t.purple}40)`}}/>
-
+    <div style={{background:t.surface,border:'1px solid '+(isEditing?t.orange:expanded?t.teal:t.border),borderRadius:12,overflow:'hidden'}}>
+      {!isEditing && <div style={{display:'flex',alignItems:grid?'stretch':'center',flexDirection:grid?'column':'row',flexWrap:'wrap',gap:12,padding:grid?16:12}}>
+        <button disabled={!demo && !image} aria-label={`Preview ${ex.name}`}
+          onClick={()=>{setExpanded(true);setVideoGender(ex.video_url?'male':'female');setPlaying(!!demo)}}
+          style={{display:'flex',alignItems:'center',justifyContent:'center',position:'relative',cursor:demo||image?'pointer':'default',
+            height:grid?104:46,width:grid?'100%':50,border:0,borderRadius:9,overflow:'hidden',color:t.teal,
+            background:grid?'linear-gradient(125deg,'+t.tealDim+','+t.surfaceHigh+')':t.tealDim}}>
+          {image && <img loading="lazy" alt="" src={image} style={{position:'absolute',width:'100%',height:'100%',objectFit:'contain'}} />}
+          {demo && <span style={{position:'relative',padding:'8px 12px',borderRadius:20,fontWeight:800,background:t.bg,color:t.teal}}>▶{grid?'  Demo':''}</span>}
+          {!demo && !image && <span>—</span>}
+        </button>
+        <div style={{flex:'1 1 auto',minWidth:0,width:grid?'100%':'min(240px,60%)'}}>
+          <div style={{fontSize:grid?17:15,fontWeight:800,marginBottom:5,overflowWrap:'anywhere'}}>{ex.name}</div>
+          <div style={{fontSize:12,lineHeight:1.5,color:t.teal}}>{(ex.muscles || []).join(' · ') || 'Uncategorized'}
+            {equipment && <span style={{color:t.textDim,textTransform:'capitalize'}}> · {equipment}</span>}
+          </div>
+        </div>
+        <div style={{display:'flex',alignItems:'center',gap:6,flexWrap:'wrap'}}>
+          <span style={{fontSize:11,color:t.textDim,marginRight:8,textTransform:'capitalize'}}>{[ex.movement_pattern,ex.difficulty].filter(Boolean).join(' · ')}</span>
+          <button style={{...action,marginLeft:'auto'}} disabled={saving} onClick={openEdit}>Edit</button>
+          <button style={action} aria-expanded={expanded} onClick={()=>{setExpanded(!expanded);setPlaying(false)}}>{expanded?'Close':'Details'}</button>
+        </div>
+      </div>}
+      {(expanded || isEditing) && <div style={{maxWidth:740,margin:'0 auto'}}>
       {/* Video area */}
       {!isEditing && (() => {
         const activeUrl = videoGender === 'female' && ex.video_url_female ? ex.video_url_female : ex.video_url
@@ -696,9 +739,9 @@ function ExerciseCard({ ex, isEditing, isUploading, onEdit, onSave, onUpload, on
 
             {/* Video or placeholder */}
             {activeUrl ? (
-              <div style={{width:'100%',height:'100%',cursor:'pointer',position:'relative'}} onClick={()=>setPlaying(p=>!p)}>
+              <div style={{width:'100%',height:'100%',cursor:'pointer',position:'relative'}} onClick={()=>{if(!playing)setPlaying(true)}}>
                 {playing ? (
-                  <video src={activeUrl} autoPlay controls style={{width:'100%',height:'100%',objectFit:'cover',display:'block'}}/>
+                  <video src={activeUrl} preload="metadata" autoPlay controls style={{width:'100%',height:'100%',objectFit:'contain',display:'block'}}/>
                 ) : (
                   /* Show static thumbnail — no video decode until clicked */
                   <>
@@ -714,6 +757,7 @@ function ExerciseCard({ ex, isEditing, isUploading, onEdit, onSave, onUpload, on
                 )}
               </div>
             ) : (
+              image && !hasMale && !hasFemale ? <img src={image} alt={ex.name} style={{width:'100%',height:'100%',objectFit:'contain'}} /> :
               /* No video for this gender — show upload prompt */
               <div style={{width:'100%',height:'100%',display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:8}}>
                 <label style={{cursor:'pointer'}} onClick={e=>e.stopPropagation()}>
@@ -932,6 +976,7 @@ function ExerciseCard({ ex, isEditing, isUploading, onEdit, onSave, onUpload, on
           </fieldset>
         )}
       </div>
+      </div>}
     </div>
   )
 }

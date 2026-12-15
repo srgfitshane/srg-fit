@@ -1,5 +1,5 @@
 'use client'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { useRouter } from 'next/navigation'
 import { toastError } from '@/components/ui/Toast'
@@ -20,9 +20,10 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
   const router = useRouter()
   const inp = { background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:8, padding:'9px 12px', fontSize:13, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", width:'100%', colorScheme:'dark' as const }
   const [date,       setDate]       = useState<string>(initialDate)
-  const [mode,       setMode]       = useState<'pick'|'workout'|'event'>('pick')
+  const [mode,       setMode]       = useState<'pick'|'workout'|'event'|'video'>('pick')
   const [wkMode,     setWkMode]     = useState<'template'|'build'>('template')
   const [title,      setTitle]      = useState('')
+  const [videoUrl, setVideoUrl] = useState('')
   const [templates,  setTemplates]  = useState<any[]>([])
   const [templateId, setTemplateId] = useState('')
   const [eventType,  setEventType]  = useState('check_in_call')
@@ -32,7 +33,8 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
   useEffect(() => { if (mode === 'workout') loadTemplates() }, [mode])
 
   const loadTemplates = async () => {
-    const { data } = await supabase.from('workout_templates').select('id, title').order('title')
+    const { data, error } = await supabase.from('workout_templates').select('id, title').eq('coach_id', coachId).order('title')
+    if (error) setError(error.message)
     setTemplates(data || [])
   }
 
@@ -44,6 +46,7 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
   ]
 
   const handleSave = async () => {
+    if (!date || saving) return
     setSaving(true); setError('')
     try {
       if (mode === 'workout') {
@@ -53,23 +56,34 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ template_id: templateId, client_id: clientId, scheduled_date: date }),
         })
-        if (!res.ok) { setError('Failed to assign template'); setSaving(false); return }
-      } else if (mode === 'event') {
+        if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || 'Failed to assign template')
+      } else {
+        const video = mode === 'video'
         const meta = EVENT_TYPES.find(e => e.id === eventType)
-        await supabase.from('calendar_events').insert({
+        let location = null
+        if (video) {
+          let url
+          try { url = new URL(videoUrl) } catch { throw new Error('Enter a valid HTTPS video link.') }
+          if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Enter a valid HTTPS video link.')
+          location = url.href
+        }
+        const { data, error } = await supabase.from('calendar_events').insert({
           coach_id:coachId, client_id:clientId,
-          title:title.trim()||meta?.label||'Event', event_type:eventType,
-          start_at:date+'T10:00:00', color:meta?.color||'#8b5cf6',
-        })
+          title:title.trim() || (video ? 'Video from Coach Shane' : meta?.label || 'Event'),
+          event_type:video ? 'note' : eventType, location,
+          all_day:video, start_at:date+(video ? 'T12:00:00Z' : 'T10:00:00'),
+          color:video ? '#66baff' : meta?.color || '#8b5cf6',
+        }).select('id').single()
+        if (error || !data) throw new Error(error?.message || 'Could not save this calendar item.')
       }
-      onSave()
+      onSave(date)
     } catch(e: any) { setError(e.message); setSaving(false) }
   }
 
   // pick screen
   if (mode === 'pick') return (
-    <div style={{ position:'fixed', inset:0, background:'#00000090', zIndex:1000, display:'flex', alignItems:'flex-end', justifyContent:'center', padding:16 }} onClick={onClose}>
-      <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, width:'100%', maxWidth:420 }}>
+    <div style={{ position:'fixed', inset:0, background:'#00000090', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }} onClick={()=>{if (!saving) onClose()}}>
+      <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, maxHeight:'90dvh', overflowY:'auto', width:'100%', maxWidth:420 }}>
         <div style={{ marginBottom:16 }}>
           <div style={{ fontSize:10, fontWeight:800, color:t.textMuted, textTransform:'uppercase' as const, letterSpacing:'0.06em', marginBottom:6, textAlign:'center' as const }}>
             Schedule for
@@ -80,12 +94,16 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
             {new Date(date+'T12:00').toLocaleDateString([], { weekday:'long', month:'long', day:'numeric' })}
           </div>
         </div>
-        <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:10 }}>
-          <button onClick={()=>setMode('workout')}
+        <div style={{ display:'grid', gridTemplateColumns:'repeat(3, 1fr)', gap:8 }}>
+          <button disabled={!date} onClick={()=>setMode('workout')}
             style={{ padding:'18px 12px', borderRadius:14, border:'1px solid '+t.teal+'40', background:t.tealDim, color:t.teal, fontWeight:800, fontSize:13, cursor:'pointer', display:'flex', flexDirection:'column', alignItems:'center', gap:8 }}>
             <span style={{ fontSize:24 }}>🏋️</span>Workout
           </button>
-          <button onClick={()=>setMode('event')}
+          <button disabled={!date} onClick={()=>setMode('video')}
+            style={{ padding:12, borderRadius:14, border:'1px solid #66baff55', background:'#66baff12', color:'#66baff', fontWeight:800, cursor:'pointer' }}>
+            <span style={{ display:'block', fontSize:24, marginBottom:8 }}>🎬</span>Video link
+          </button>
+          <button disabled={!date} onClick={()=>setMode('event')}
             style={{ padding:'18px 12px', borderRadius:14, border:'1px solid '+t.border, background:t.surfaceHigh, color:t.textDim, fontWeight:800, fontSize:13, cursor:'pointer', display:'flex', flexDirection:'column', alignItems:'center', gap:8 }}>
             <span style={{ fontSize:24 }}>📅</span>Event / Note
           </button>
@@ -96,12 +114,12 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
 
   // workout screen
   if (mode === 'workout') return (
-    <div style={{ position:'fixed', inset:0, background:'#00000090', zIndex:1000, display:'flex', alignItems:'flex-end', justifyContent:'center', padding:16 }} onClick={onClose}>
-      <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, width:'100%', maxWidth:420, maxHeight:'85vh', overflowY:'auto' }}>
+    <div style={{ position:'fixed', inset:0, background:'#00000090', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }} onClick={()=>{if (!saving) onClose()}}>
+      <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, maxHeight:'90dvh', overflowY:'auto', width:'100%', maxWidth:420 }}>
         <div style={{ display:'flex', justifyContent:'space-between', marginBottom:16 }}>
-          <button onClick={()=>setMode('pick')} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:13 }}>← Back</button>
-          <div style={{ fontSize:13, fontWeight:800 }}>Schedule Workout</div>
-          <button onClick={onClose} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:18 }}>✕</button>
+          <button disabled={saving} onClick={()=>{setError('');setMode('pick')}} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:13 }}>← Back</button>
+          <div style={{ fontSize:13, fontWeight:800 }}>🏋️ Schedule workout · {date}</div>
+          <button onClick={()=>{if (!saving) onClose()}} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:18 }}>✕</button>
         </div>
         <div style={{ display:'flex', flexDirection:'column', gap:14 }}>
           <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8 }}>
@@ -119,7 +137,7 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
               </div>
               <button onClick={()=>{
                 onClose()
-                router.push(`/dashboard/coach/workouts?auto_client=${clientId}&auto_date=${date}&return=${encodeURIComponent(returnUrl||'/dashboard/coach')}`)
+                router.push(`/dashboard/coach/workouts?auto_client=${clientId}&auto_date=${date}&return=${encodeURIComponent(returnUrl+'&schedule_date='+date)}`)
               }} style={{ background:`linear-gradient(135deg,${t.teal},${t.teal}cc)`, border:'none', borderRadius:10, padding:'11px 20px', fontSize:13, fontWeight:800, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                 🔨 Open Workout Builder
               </button>
@@ -127,17 +145,17 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
           )}
           {wkMode==='template' && (
             templates.length===0
-              ? <div style={{ fontSize:12, color:t.textMuted, padding:'8px 0' }}>No templates yet. Create one in Programs.</div>
+              ? <div style={{ fontSize:12, color:t.textMuted, padding:'8px 0' }}>No templates yet. Choose Build New to create one.</div>
               : <select value={templateId} onChange={e=>setTemplateId(e.target.value)} style={inp}>
                   <option value="">— Select template —</option>
                   {templates.map(tpl=><option key={tpl.id} value={tpl.id}>{tpl.title}</option>)}
                 </select>
           )}
           {error && <div style={{ fontSize:12, color:t.red, background:t.redDim, borderRadius:8, padding:'8px 12px' }}>{error}</div>}
-          <button onClick={handleSave} disabled={saving}
+          {wkMode==='template' && <button onClick={handleSave} disabled={saving || !templateId}
             style={{ background:'linear-gradient(135deg,'+t.teal+','+t.teal+'cc)', border:'none', borderRadius:10, padding:'12px', fontSize:13, fontWeight:800, color:'#000', cursor:'pointer', opacity:saving?0.6:1 }}>
-            {saving ? 'Scheduling...' : '📅 Schedule Workout'}
-          </button>
+            {saving ? 'Scheduling...' : 'Save workout to calendar'}
+          </button>}
         </div>
       </div>
     </div>
@@ -145,27 +163,30 @@ function AddDayModal({ date: initialDate, clientId, coachId, supabase, t, onSave
 
   // event screen
   return (
-    <div style={{ position:'fixed', inset:0, background:'#00000090', zIndex:1000, display:'flex', alignItems:'flex-end', justifyContent:'center', padding:16 }} onClick={onClose}>
-      <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, width:'100%', maxWidth:420, maxHeight:'85vh', overflowY:'auto' }}>
+    <div style={{ position:'fixed', inset:0, background:'#00000090', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }} onClick={()=>{if (!saving) onClose()}}>
+      <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, maxHeight:'90dvh', overflowY:'auto', width:'100%', maxWidth:420 }}>
         <div style={{ display:'flex', justifyContent:'space-between', marginBottom:16 }}>
-          <button onClick={()=>setMode('pick')} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:13 }}>← Back</button>
-          <div style={{ fontSize:13, fontWeight:800 }}>Add Event</div>
-          <button onClick={onClose} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:18 }}>✕</button>
+          <button disabled={saving} onClick={()=>{setError('');setMode('pick')}} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:13 }}>← Back</button>
+          <div style={{ fontSize:13, fontWeight:800 }}>{mode==='video' ? '🎬 Schedule video' : '📅 Add event'} · {date}</div>
+          <button onClick={()=>{if (!saving) onClose()}} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:18 }}>✕</button>
         </div>
         <div style={{ display:'flex', flexDirection:'column', gap:14 }}>
-          <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8 }}>
+          {mode==='video' ? (
+            <input type="url" aria-label="Video link" value={videoUrl} onChange={e=>setVideoUrl(e.target.value)}
+              placeholder="Paste a shareable HTTPS video link" style={{ ...inp, fontSize:16, borderColor:t.orange }} />
+          ) : <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8 }}>
             {EVENT_TYPES.map(et=>(
               <button key={et.id} onClick={()=>setEventType(et.id)}
                 style={{ padding:'10px', borderRadius:10, border:'1px solid '+(eventType===et.id?et.color:t.border), background:eventType===et.id?et.color+'22':'transparent', color:eventType===et.id?et.color:t.textDim, fontWeight:700, fontSize:12, cursor:'pointer', textAlign:'left' }}>
                 {et.icon} {et.label}
               </button>
             ))}
-          </div>
+          </div>}
           <input value={title} onChange={e=>setTitle(e.target.value)} placeholder="Title (optional — defaults to type)" style={inp} />
           {error && <div style={{ fontSize:12, color:t.red, background:t.redDim, borderRadius:8, padding:'8px 12px' }}>{error}</div>}
           <button onClick={handleSave} disabled={saving}
             style={{ background:'linear-gradient(135deg,'+t.teal+','+t.teal+'cc)', border:'none', borderRadius:10, padding:'12px', fontSize:13, fontWeight:800, color:'#000', cursor:'pointer', opacity:saving?0.6:1 }}>
-            {saving ? 'Saving...' : '📅 Add to Schedule'}
+            {saving ? 'Saving...' : 'Save to calendar'}
           </button>
         </div>
       </div>
@@ -184,15 +205,27 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
 }) {
   const router = useRouter()
   const today = new Date()
-  const [viewMonth,  setViewMonth]  = useState(today.getMonth())
-  const [viewYear,   setViewYear]   = useState(today.getFullYear())
+  const [anchor, setAnchor] = useState(today)
+  const [fortnight, setFortnight] = useState(false)
+  useEffect(() => {
+    setFortnight(window.matchMedia('(min-width: 1000px)').matches)
+    const focus = new URLSearchParams(window.location.search).get('schedule_date')
+    if (focus && /^\d{4}-\d{2}-\d{2}$/.test(focus)) {
+      const date = new Date(focus+'T12:00')
+      if (toDateStr(date)===focus) setAnchor(date)
+    }
+  }, [])
+  const [dragged, setDragged] = useState<any>(null)
+  const [target, setTarget] = useState('')
+  const [moving, setMoving] = useState(false)
+  const [moveError, setMoveError] = useState('')
+  const viewYear = anchor.getFullYear(), viewMonth = anchor.getMonth()
   const [sessions,   setSessions]   = useState<any[]>([])
   const [calEvents,  setCalEvents]  = useState<any[]>([])
   const [loading,    setLoading]    = useState(true)
   const [addModal,   setAddModal]   = useState<string|null>(null) // date string or null
   const [delConfirm, setDelConfirm] = useState<any>(null) // item to delete
   const [reschedDate, setReschedDate] = useState('')      // new date when rescheduling
-  const reschedRef = useRef<HTMLInputElement>(null)       // for one-tap showPicker()
   const [clipboard, setClipboard] = useState<{ sessionId: string; title: string; sourceDate: string } | null>(null)
   const [pasting, setPasting] = useState(false)
 
@@ -228,18 +261,24 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
 
   const load = async () => {
     setLoading(true)
-    const [{ data: sess }, { data: evts }] = await Promise.all([
+    const [{ data: sess, error: sessionError }, { data: evts, error: eventError }] = await Promise.all([
       supabase.from('workout_sessions')
-        .select('id, title, scheduled_date, status, session_exercises(id, is_open_slot, slot_constraint, exercise_name, order_index)')
+        .select('id, title, scheduled_date, status, started_at, completed_at, session_exercises(sets_prescribed, reps_prescribed, id, is_open_slot, slot_constraint, exercise_name, order_index)')
         .eq('client_id', clientId)
         .not('scheduled_date', 'is', null)
+        .not('program_id', 'is', null)
         .neq('status', 'template')
         .order('scheduled_date'),
       supabase.from('calendar_events')
-        .select('id, title, event_type, start_at, color')
+        .select('id, title, event_type, start_at, color, location, all_day')
         .eq('client_id', clientId)
         .order('start_at'),
     ])
+    if (sessionError || eventError) {
+      toastError('Could not load calendar: ' + (sessionError || eventError).message)
+      setLoading(false)
+      return
+    }
     setSessions(sess || [])
     setCalEvents(evts || [])
     setLoading(false)
@@ -251,6 +290,7 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
   // the operation (e.g. RLS, network blip).
   const deleteSession = async (id: string) => {
     const { error } = await supabase.from('workout_sessions').delete().eq('id', id)
+      .eq('client_id',clientId).eq('coach_id',coachId).not('program_id','is',null).select('id').single()
     if (error) {
       toastError('Could not delete session: ' + error.message)
       return
@@ -260,6 +300,7 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
   }
   const deleteEvent = async (id: string) => {
     const { error } = await supabase.from('calendar_events').delete().eq('id', id)
+      .eq('client_id',clientId).eq('coach_id',coachId).select('id').single()
     if (error) {
       toastError('Could not delete event: ' + error.message)
       return
@@ -267,25 +308,38 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
     setCalEvents(p => p.filter(e => e.id !== id))
     setDelConfirm(null)
   }
-  // Accepts the new date directly so the date-input onChange can apply
-  // immediately (state setters are async; reading reschedDate here would lag).
-  const rescheduleSession = async (dateOverride?: string) => {
-    const newDate = dateOverride || reschedDate
-    if (!newDate || !delConfirm?.id) return
-    const { error } = await supabase.from('workout_sessions').update({ scheduled_date: newDate }).eq('id', delConfirm.id)
-    if (error) {
-      toastError('Could not reschedule: ' + error.message)
-      return
-    }
-    setSessions(p => p.map(s => s.id === delConfirm.id ? { ...s, scheduled_date: newDate } : s))
-    setDelConfirm(null)
-    setReschedDate('')
+  const movable = (item:any) => item._type === 'session' && ['scheduled','assigned'].includes(item.status) && !item.started_at && !item.completed_at
+  const openItem = (item:any, date = '') => {
+    setDelConfirm(item)
+    setMoveError('')
+    setReschedDate(date)
+  }
+  const rescheduleSession = async () => {
+    const session = delConfirm
+    if (!reschedDate || !movable(session) || moving || reschedDate === session.scheduled_date) return
+    setMoving(true)
+    setMoveError('')
+    try {
+      const { data, error } = await supabase.from('workout_sessions').update({ scheduled_date: reschedDate })
+        .eq('id', session.id).eq('client_id', clientId).eq('coach_id', coachId)
+        .eq('scheduled_date', session.scheduled_date).eq('status', session.status)
+        .not('program_id','is',null).is('started_at',null).is('completed_at',null).select('id').single()
+      if (error || !data) throw new Error(error?.code === 'PGRST116' ? 'This workout changed. Refresh the calendar and try again.' : error?.message || 'Could not move this workout.')
+      setSessions(prev => prev.map(s => s.id === session.id ? { ...s, scheduled_date: reschedDate } : s))
+      if (!cells.some(d => d && toDateStr(d) === reschedDate)) setAnchor(new Date(reschedDate+'T12:00'))
+      openItem(null)
+    } catch (err:any) { setMoveError(err.message) }
+    finally { setMoving(false) }
   }
 
   // Build calendar grid
   const firstDay = new Date(viewYear, viewMonth, 1)
   const lastDay  = new Date(viewYear, viewMonth + 1, 0)
-  const cells: (Date|null)[] = [
+  const monday = anchor.getDate() - (anchor.getDay()+6)%7
+  const days = Array.from({ length:14 }, (_,i) => new Date(viewYear,viewMonth,monday+i))
+  const step = (n:number) => setAnchor(fortnight ? new Date(viewYear,viewMonth,monday+n*7) : new Date(viewYear,viewMonth+n,1))
+  const fmt = (d:Date) => d.toLocaleDateString([], { month:'short', day:'numeric' })
+  const cells: (Date|null)[] = fortnight ? days : [
     ...Array(firstDay.getDay()).fill(null),
     ...Array.from({ length: lastDay.getDate() }, (_, i) => new Date(viewYear, viewMonth, i + 1))
   ]
@@ -298,12 +352,12 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
       .map(s => ({ ...s, _type: 'session', _color: s.status === 'completed' ? '#22c55e' : s.status === 'in_progress' ? '#f5a623' : t.teal }))
     const evts = calEvents
       .filter(e => e.start_at?.startsWith(ds))
-      .map(e => ({ ...e, _type: 'event', _color: e.color || '#8b5cf6' }))
+      .map(e => ({ ...e, _type: 'event', video: e.all_day && e.event_type==='note' && e.location?.startsWith('https://') ? e.location : null, _color: e.color || '#8b5cf6' }))
     return [...sess, ...evts]
   }
 
   const STATUS_LABEL: Record<string,string> = {
-    scheduled: 'Scheduled', in_progress: 'In Progress',
+    assigned: 'Scheduled', scheduled: 'Scheduled', in_progress: 'In Progress',
     completed: 'Done', skipped: 'Skipped',
   }
   const EVENT_ICON: Record<string,string> = {
@@ -315,15 +369,15 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
   )
 
   return (
-    <div style={{ padding:'16px 12px', maxWidth:900, margin:'0 auto' }}>
+    <div style={{ padding:'16px 0', maxWidth:1144, margin:'0 auto' }}>
 
       {/* Header */}
       <div style={{ display:'flex', alignItems:'center', gap:12, marginBottom:14 }}>
         <div style={{ flex:1 }}>
           <div style={{ fontSize:15, fontWeight:800 }}>📅 Schedule</div>
-          <div style={{ fontSize:12, color:t.textMuted }}>Tap any day, or use the buttons below</div>
+          <div style={{ fontSize:12, color:t.textMuted }}>Drag a planned workout or open it to change dates. Use + to add to any day.</div>
         </div>
-        <button onClick={()=>{ setViewMonth(today.getMonth()); setViewYear(today.getFullYear()) }}
+        <button onClick={()=>{ setAnchor(today) }}
           style={{ background:t.tealDim, border:'1px solid '+t.teal+'40', borderRadius:8, padding:'6px 12px', fontSize:11, fontWeight:700, color:t.teal, cursor:'pointer' }}>
           Today
         </button>
@@ -342,7 +396,7 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
           <div style={{ display:'flex', gap:8, marginBottom:16 }}>
             <button onClick={()=>setAddModal(todayStr)}
               style={{ flex:1, background:`linear-gradient(135deg,${t.teal},${t.teal}cc)`, border:'none', borderRadius:10, padding:'11px', fontSize:13, fontWeight:800, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-              + Schedule Workout / Event
+              + Schedule workout, video or event
             </button>
             {todayLoggable && (
               <button onClick={()=>{
@@ -358,13 +412,16 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
         )
       })()}
 
-      {/* Month nav */}
-      <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:14 }}>
-        <button onClick={()=>{ const d=new Date(viewYear,viewMonth-1,1); setViewMonth(d.getMonth()); setViewYear(d.getFullYear()) }}
-          style={{ background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:8, padding:'6px 12px', color:t.text, cursor:'pointer', fontSize:16 }}>‹</button>
-        <div style={{ fontSize:15, fontWeight:800, flex:1, textAlign:'center' }}>{MONTHS[viewMonth]} {viewYear}</div>
-        <button onClick={()=>{ const d=new Date(viewYear,viewMonth+1,1); setViewMonth(d.getMonth()); setViewYear(d.getFullYear()) }}
-          style={{ background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:8, padding:'6px 12px', color:t.text, cursor:'pointer', fontSize:16 }}>›</button>
+      <div style={{ display:'flex', alignItems:'center', flexWrap:'wrap', gap:8, marginBottom:14 }}>
+        <div style={{ display:'flex', gap:4 }}>
+          {['2 weeks', 'Month'].map((label,i) => <button key={label} aria-pressed={fortnight===(i===0)} onClick={()=>setFortnight(i===0)}
+            style={{ background:fortnight===(i===0)?t.tealDim:t.surface, color:fortnight===(i===0)?t.teal:t.textDim, border:'1px solid '+t.border, borderRadius:8, padding:'8px 12px', fontWeight:700, cursor:'pointer' }}>{label}</button>)}
+        </div>
+        <div style={{ display:'flex', alignItems:'center', flex:'1 1 230px', gap:8 }}>
+          <button aria-label="Previous" onClick={()=>step(-1)} style={{ background:t.surfaceHigh, color:t.text, border:0, borderRadius:8, padding:'7px 14px', cursor:'pointer' }}>‹</button>
+          <strong style={{ fontSize:15, flex:1, textAlign:'center' }}>{fortnight ? `${fmt(days[0])} – ${fmt(days[13])}, ${days[13].getFullYear()}` : `${MONTHS[viewMonth]} ${viewYear}`}</strong>
+          <button aria-label="Next" onClick={()=>step(1)} style={{ background:t.surfaceHigh, color:t.text, border:0, borderRadius:8, padding:'7px 14px', cursor:'pointer' }}>›</button>
+        </div>
       </div>
 
       {/* Clipboard banner — shown only when a session has been copied */}
@@ -385,50 +442,85 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
         </div>
       )}
 
-      {/* Day headers */}
-      <div style={{ display:'grid', gridTemplateColumns:'repeat(7,1fr)', marginBottom:4 }}>
-        {['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(d => (
-          <div key={d} style={{ textAlign:'center', fontSize:11, fontWeight:700, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.06em', padding:'4px 0' }}>{d}</div>
-        ))}
-      </div>
-
-      {/* Calendar grid */}
-      <div style={{ display:'grid', gridTemplateColumns:'repeat(7,1fr)', gap:3 }}>
-        {cells.map((d, i) => {
-          const isToday   = d ? isSameDay(d, today) : false
-          const dayItems  = d ? itemsForDay(d) : []
-          const dateStr   = d ? toDateStr(d) : ''
-          return (
-            <div key={i}
-              onClick={() => {
-                if (!d) return
-                if (clipboard) { handlePaste(dateStr); return }
-                setAddModal(dateStr)
-              }}
-              style={{ minHeight:56, background:isToday?t.surfaceHigh:t.surface, border:'1px solid '+(isToday?t.teal+'50':t.border), borderRadius:8, padding:'4px 4px', cursor:d?'pointer':'default', opacity:d?1:0.25, position:'relative', overflow:'hidden' }}>
-              {d && <>
-                <div style={{ fontSize:11, fontWeight:isToday?900:600, color:isToday?t.teal:t.textDim, marginBottom:3 }}>{d.getDate()}</div>
-                {dayItems.map(item => {
-                  const openSlots = item._type==='session' ? (item.session_exercises||[]).filter((e:any)=>e.is_open_slot).length : 0
+      <div style={{ overflowX:'auto' }}>
+        <div style={{ minWidth:fortnight?850:0, display:'grid', gridTemplateColumns:'repeat(7,minmax(0,1fr))', gap:fortnight?6:3 }}>
+          {(fortnight ? ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'] : ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']).map(day =>
+            <div key={day} style={{ fontSize:11, fontWeight:800, textAlign:'center', color:t.textDim, paddingBottom:6 }}>{day}</div>
+          )}
+          {cells.map((d,i) => {
+            if (!d) return <div key={i} />
+            const isToday = isSameDay(d, today)
+            const dateStr = toDateStr(d)
+            const add = () => clipboard ? handlePaste(dateStr) : setAddModal(dateStr)
+            const hovered = target === dateStr
+            return (
+              <div key={dateStr} onClick={add}
+                onDragOver={e => {
+                  if (!dragged || dragged.scheduled_date===dateStr) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect='move'
+                  setTarget(dateStr)
+                }}
+                onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setTarget('') }}
+                onDrop={e => {
+                  e.preventDefault()
+                  if (dragged && dragged.scheduled_date !== dateStr) openItem(dragged,dateStr)
+                  setDragged(null)
+                  setTarget('')
+                }}
+                style={{ minHeight:fortnight?175:68, padding:fortnight?7:2, cursor:'pointer', borderRadius:9,
+                  background:hovered?t.tealDim:isToday?t.surfaceHigh:t.surface, border:'1px solid '+(hovered?t.orange:isToday?t.teal:t.border) }}>
+                <button onClick={e=>{e.stopPropagation(); add()}} disabled={pasting}
+                  aria-label={`${clipboard?'Paste workout':'Add item'} on ${dateStr}`}
+                  style={{ display:'flex', justifyContent:'space-between', alignItems:'center', width:'100%', padding:fortnight?'0 3px 7px':'0 1px', border:0, background:'none', cursor:'pointer', fontSize:fortnight?13:11, fontWeight:800, color:isToday?t.teal:t.textDim }}>
+                  {fortnight ? fmt(d) : d.getDate()}<span style={{ color:t.teal, fontSize:19 }}>+</span>
+                </button>
+                {itemsForDay(d).map(item => {
+                  const session = item._type==='session'
+                  const canMove = !clipboard && movable(item)
+                  const exercises = [...(item.session_exercises||[])].sort((a,b)=>a.order_index-b.order_index)
+                  const openSlots = exercises.filter(e=>e.is_open_slot).length
+                  const late = movable(item) && dateStr < toDateStr(today)
+                  const accent = late ? t.orange : item._color
                   return (
-                    <div key={item.id}
-                      onClick={e => { e.stopPropagation(); setDelConfirm(item) }}
-                      style={{ fontSize:9, fontWeight:700, background:item._color+'22', color:item._color, border:'1px solid '+item._color+'40', borderRadius:4, padding:'2px 5px', marginBottom:2, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', cursor:'pointer', display:'flex', alignItems:'center', gap:3 }}
-                      title={item.title}>
-                      {item._type==='session' ? '🏋️' : (EVENT_ICON[item.event_type]||'📅')} {item.title}
-                      {openSlots > 0 && <span style={{fontSize:8,background:'#f5a62333',color:'#f5a623',borderRadius:3,padding:'1px 3px',flexShrink:0}}>🎲{openSlots}</span>}
-                    </div>
+                    <button key={item.id} title={item.title} draggable={canMove}
+                      onDragStart={e=>{
+                        e.dataTransfer.setData('text/plain',item.title)
+                        e.dataTransfer.effectAllowed='move'
+                        setDragged(item)
+                      }}
+                      onDragEnd={()=>{setDragged(null);setTarget('')}}
+                      onClick={e=>{e.stopPropagation();openItem(item)}}
+                      style={{ display:'block', width:'100%', marginBottom:4, textAlign:'left', background:accent+'13', color:t.text, padding:fortnight?'10px 8px':'5px 2px',
+                        border:0, borderLeft:'3px solid '+accent, borderRadius:6, cursor:canMove?'grab':'pointer', opacity:dragged?.id===item.id?0.5:1, overflow:'hidden' }}>
+                      {fortnight && <span style={{ display:'block', fontSize:10, fontWeight:800, color:accent, marginBottom:5 }}>
+                        {canMove && '⠿ '}{session ? (late?'Past due':STATUS_LABEL[item.status]||item.status) : item.video?'▶ Video':'Event'}
+                      </span>}
+                      <strong style={{ display:'block', fontSize:fortnight?13:10, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:fortnight?'normal':'nowrap', overflowWrap:'anywhere' }}>
+                        {!fortnight && (session?'🏋️ ':item.video?'▶ ':'📅 ')}{item.title}
+                      </strong>
+                      {fortnight && exercises.slice(0,3).map(ex=>
+                        <span key={ex.id} title={ex.exercise_name} style={{ display:'block', color:t.textDim, marginTop:5, fontSize:11, overflow:'hidden', whiteSpace:'nowrap', textOverflow:'ellipsis' }}>
+                          {ex.sets_prescribed && ex.reps_prescribed ? `${ex.sets_prescribed}×${ex.reps_prescribed} ` : ''}{ex.is_open_slot?'Open slot':ex.exercise_name}
+                        </span>)}
+                      {fortnight && exercises.length>3 && <span style={{ fontSize:11, color:t.textMuted }}>+{exercises.length-3} more</span>}
+                      {openSlots>0 && <span style={{ display:'block', fontSize:10, color:t.orange }}>🎲 {openSlots}</span>}
+                    </button>
                   )
                 })}
-                {/* + button always visible on hover via JS alternative — show on empty days */}
-                {dayItems.length === 0 && (
-                  <div style={{ position:'absolute', bottom:4, right:4, width:16, height:16, borderRadius:'50%', background:t.border, display:'flex', alignItems:'center', justifyContent:'center', fontSize:10, color:t.textMuted, fontWeight:700 }}>+</div>
-                )}
-              </>}
-            </div>
-          )
-        })}
+              </div>
+            )
+          })}
+        </div>
       </div>
+      {fortnight && <div style={{ display:'flex', gap:16, flexWrap:'wrap', marginTop:12 }}>
+        {[0,7].map(i => {
+          const week = sessions.filter(s=>s.scheduled_date>=toDateStr(days[i]) && s.scheduled_date<=toDateStr(days[i+6]))
+          return <div key={i} style={{ flex:'1 1 220px', background:t.surface, padding:'10px 14px', borderRadius:9, fontSize:12, color:t.textDim }}>
+            <strong style={{ color:t.text }}>{fmt(days[i])} – {fmt(days[i+6])}</strong> · {week.filter(s=>s.status==='completed').length} of {week.length} workouts done
+          </div>
+        })}
+      </div>}
 
       {/* Legend */}
       <div style={{ display:'flex', gap:16, marginTop:16, flexWrap:'wrap' }}>
@@ -448,7 +540,11 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
           coachId={coachId}
           supabase={supabase}
           t={t}
-          onSave={async () => { setAddModal(null); await load() }}
+          onSave={async (date:string) => {
+            setAddModal(null)
+            if (!cells.some(d => d && toDateStr(d)===date)) setAnchor(new Date(date+'T12:00'))
+            await load()
+          }}
           onClose={() => setAddModal(null)}
           returnUrl={`/dashboard/coach/clients/${clientId}?tab=calendar`}
         />,
@@ -457,10 +553,10 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
 
       {/* Delete / detail confirm — portal to body */}
       {delConfirm && typeof document !== 'undefined' && createPortal(
-        <div style={{ position:'fixed', inset:0, background:'#00000090', zIndex:1000, display:'flex', alignItems:'flex-end', justifyContent:'center', padding:16 }} onClick={()=>{ setDelConfirm(null); setReschedDate('') }}>
-          <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, width:'100%', maxWidth:420, maxHeight:'85vh', overflowY:'auto' }}>
+        <div style={{ position:'fixed', inset:0, background:'#00000090', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }} onClick={()=>{ if (!moving) openItem(null) }}>
+          <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, maxHeight:'90dvh', overflowY:'auto', width:'100%', maxWidth:420 }}>
             <div style={{ fontSize:14, fontWeight:800, marginBottom:8 }}>
-              {delConfirm._type==='session' ? '🏋️' : (EVENT_ICON[delConfirm.event_type]||'📅')} {delConfirm.title}
+              {delConfirm._type==='session' ? '🏋️' : delConfirm.video?'▶':(EVENT_ICON[delConfirm.event_type]||'📅')} {delConfirm.title}
             </div>
             <div style={{ fontSize:12, color:t.textMuted, marginBottom:6 }}>
               {delConfirm._type==='session' ? delConfirm.scheduled_date : delConfirm.start_at?.split('T')[0]}
@@ -487,34 +583,21 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
                 </div>
               )
             })()}
-            {/* Reschedule — sessions only. One tap: the button opens the native
-                date picker (showPicker), and picking a date applies the move
-                immediately — no second tap on the field, no separate confirm.
-                The date input is kept (offscreen) as the picker anchor and as a
-                fallback for browsers without showPicker(). */}
-            {delConfirm._type==='session' && (
-              <div style={{ marginBottom:16, position:'relative' }}>
-                <div style={{ fontSize:11, fontWeight:700, color:t.textMuted, textTransform:'uppercase' as const, letterSpacing:'0.06em', marginBottom:6 }}>Reschedule</div>
-                <button
-                  onClick={()=>{
-                    const el = reschedRef.current
-                    if (!el) return
-                    // showPicker() opens the native calendar on one tap; focus()
-                    // is the fallback where it isn't supported / throws.
-                    if (typeof el.showPicker === 'function') { try { el.showPicker() } catch { el.focus() } }
-                    else el.focus()
-                  }}
-                  style={{ width:'100%', background:`linear-gradient(135deg,${t.teal},${t.teal}cc)`, border:'none', borderRadius:10, padding:'10px', fontSize:13, fontWeight:800, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                  📅 Pick a new date
-                </button>
-                {/* Offscreen anchor for the native picker. Positioned at the
-                    button's bottom-left so the desktop calendar dropdown lands
-                    in the right spot; on mobile the picker is a full sheet. */}
-                <input ref={reschedRef} type="date" value={reschedDate}
-                  onChange={e=>{ const d=e.target.value; setReschedDate(d); if(d) rescheduleSession(d) }}
-                  style={{ position:'absolute', left:0, bottom:0, width:1, height:1, opacity:0, pointerEvents:'none' }} tabIndex={-1} aria-hidden="true" />
+            {delConfirm.video && <a href={delConfirm.video} target="_blank" rel="noopener noreferrer" style={{ display:'block', marginBottom:16, color:t.teal }}>▶ Watch video ↗</a>}
+            {movable(delConfirm) && (
+              <div style={{ marginBottom:16, padding:12, border:'1px solid '+(reschedDate?t.orange:t.border), borderRadius:12 }}>
+                <label style={{ fontSize:12, color:t.textDim }}>📅 Move workout to
+                  <input type="date" disabled={moving} value={reschedDate || delConfirm.scheduled_date} onChange={e=>setReschedDate(e.target.value===delConfirm.scheduled_date?'':e.target.value)}
+                    style={{ display:'block', width:'100%', background:t.surfaceHigh, color:t.text, fontSize:16, padding:9, borderRadius:8, marginTop:6, border:'1px solid '+t.border, colorScheme:'dark' }} />
+                </label>
+                {moveError && <p role="alert" style={{ color:t.red, fontSize:13 }}>{moveError}</p>}
+                {reschedDate && reschedDate!==delConfirm.scheduled_date && <button disabled={moving} onClick={rescheduleSession}
+                  style={{ width:'100%', marginTop:10, background:t.orange, border:0, borderRadius:8, padding:11, fontWeight:800, cursor:'pointer', color:'#101010' }}>
+                  {moving ? 'Saving…' : 'Save move'}
+                </button>}
               </div>
             )}
+            {!reschedDate && <>
             {/* Copy to another day — sessions only */}
             {delConfirm._type==='session' && (
               <button onClick={()=>{
@@ -541,15 +624,16 @@ export default function ScheduleTab({ clientId, coachId, clientName, supabase, t
                 {delConfirm.status==='in_progress' ? '▶️ Continue Logging' : '💪 Log This Workout'}
               </button>
             )}
+            </>}
             <div style={{ display:'flex', gap:8 }}>
-              <button onClick={()=>{ setDelConfirm(null); setReschedDate('') }}
+              <button disabled={moving} onClick={()=>openItem(null)}
                 style={{ flex:1, background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:10, padding:'10px', fontSize:13, fontWeight:700, color:t.textDim, cursor:'pointer' }}>
                 Cancel
               </button>
-              <button onClick={()=>delConfirm._type==='session' ? deleteSession(delConfirm.id) : deleteEvent(delConfirm.id)}
+              {!reschedDate && <button onClick={()=>delConfirm._type==='session' ? deleteSession(delConfirm.id) : deleteEvent(delConfirm.id)}
                 style={{ flex:1, background:t.redDim, border:'1px solid '+t.red+'40', borderRadius:10, padding:'10px', fontSize:13, fontWeight:700, color:t.red, cursor:'pointer' }}>
                 Remove
-              </button>
+              </button>}
             </div>
           </div>
         </div>,

@@ -21,6 +21,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'template, exercises, and client_id required' }, { status: 400 })
   }
 
+  const { data: client, error: clientError } = await supabase.from('clients')
+    .select('id').eq('id',client_id).eq('coach_id',user.id).single()
+  if (clientError || !client) return NextResponse.json({ error: 'Client not found' }, { status: 404 })
+
   const adminDb = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SERVICE_ROLE_KEY!
@@ -73,15 +77,17 @@ export async function POST(req: Request) {
   console.log('[save-and-assign] Exercises saved:', exercises.length)
 
   // 3. Find or create self-service program for this client
-  let { data: program } = await adminDb
+  let { data: program, error: programError } = await adminDb
     .from('programs').select('id')
-    .eq('client_id', client_id).eq('is_self_service', true).single()
+    .eq('client_id', client_id).eq('coach_id', user.id).eq('is_self_service', true).maybeSingle()
+  if (programError) return NextResponse.json({ error: 'Could not load the workout program' }, { status: 500 })
 
   if (!program) {
-    const { data: newProg } = await adminDb.from('programs').insert({
+    const { data: newProg, error: createError } = await adminDb.from('programs').insert({
       client_id, coach_id: user.id, name: 'My Workouts',
       is_template: false, active: true, is_self_service: true, status: 'active',
     }).select('id').single()
+    if (createError) return NextResponse.json({ error: 'Could not create program' }, { status: 500 })
     program = newProg
   }
 
@@ -133,7 +139,9 @@ export async function POST(req: Request) {
   if (sessExErr) {
     // Roll back the session -- an assigned workout with zero exercises is
     // worse than a visible failure the coach can retry.
-    await adminDb.from('workout_sessions').delete().eq('id', session.id)
+    const { error: cleanupError } = await adminDb.from('workout_sessions').delete()
+      .eq('id', session.id).eq('coach_id',user.id).not('program_id','is',null).select('id').single()
+    if (cleanupError) return NextResponse.json({ error:'Exercise save failed. Check the calendar for an empty session.' }, { status:500 })
     return NextResponse.json({ error: sessExErr.message || 'Session exercise save failed' }, { status: 500 })
   }
 

@@ -226,10 +226,15 @@ export default function ClientResourcesPage() {
                               <div style={{flex:1,minWidth:0}}>
                                 <div style={{display:'flex',alignItems:'center',gap:6,marginBottom:4,flexWrap:'wrap' as const}}>
                                   <div style={{fontSize:14,fontWeight:700}}>{item.title}</div>
-                                  <span style={{fontSize:10,fontWeight:700,padding:'2px 7px',borderRadius:20,background:alpha(tm.color, 9),color:tm.color}}>{tm.label}</span>
+                                  <span style={{fontSize:10,fontWeight:700,padding:'2px 7px',borderRadius:20,background:alpha(tm.color, 9),color:tm.color}}>{item.content_type==='article' && item.tags?.includes('recipe') ? 'Recipe' : tm.label}</span>
                                   {(item.duration||item.estimated_duration) && <span style={{fontSize:10,color:t.textMuted,background:t.surfaceHigh,padding:'2px 7px',borderRadius:20}}>⏱ {item.estimated_duration||item.duration}</span>}
                                 </div>
-                                {item.description && <div style={{fontSize:12,color:t.textDim,lineHeight:1.5,marginBottom:6}}>{item.description}</div>}
+                                {item.description && (item.content_type==='article' && item.tags?.includes('recipe') ?
+                  <details style={{fontSize:14,lineHeight:1.65,marginBottom:8}}>
+                    <summary style={{color:t.teal,fontSize:13,fontWeight:700,cursor:'pointer'}}>View recipe</summary>
+                    <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',marginTop:10,color:t.text}}>{item.description}</div>
+                  </details> :
+                  <div style={{fontSize:12,color:t.textDim,lineHeight:1.5,marginBottom:6}}>{item.description}</div>)}
                                 {(item.tags||[]).length > 0 && (
                                   <div style={{display:'flex',flexWrap:'wrap' as const,gap:4,marginBottom:8}}>
                                     {(item.tags||[]).map((tag:string)=>(
@@ -269,10 +274,15 @@ export default function ClientResourcesPage() {
                           <div style={{flex:1,minWidth:0}}>
                             <div style={{display:'flex',alignItems:'center',gap:6,marginBottom:4,flexWrap:'wrap' as const}}>
                               <div style={{fontSize:14,fontWeight:700}}>{item.title}</div>
-                              <span style={{fontSize:10,fontWeight:700,padding:'2px 7px',borderRadius:20,background:alpha(tm.color, 9),color:tm.color}}>{tm.label}</span>
+                              <span style={{fontSize:10,fontWeight:700,padding:'2px 7px',borderRadius:20,background:alpha(tm.color, 9),color:tm.color}}>{item.content_type==='article' && item.tags?.includes('recipe') ? 'Recipe' : tm.label}</span>
                               {(item.duration||item.estimated_duration) && <span style={{fontSize:10,color:t.textMuted,background:t.surfaceHigh,padding:'2px 7px',borderRadius:20}}>⏱ {item.estimated_duration||item.duration}</span>}
                             </div>
-                            {item.description && <div style={{fontSize:12,color:t.textDim,lineHeight:1.5,marginBottom:6}}>{item.description}</div>}
+                            {item.description && (item.content_type==='article' && item.tags?.includes('recipe') ?
+                  <details style={{fontSize:14,lineHeight:1.65,marginBottom:8}}>
+                    <summary style={{color:t.teal,fontSize:13,fontWeight:700,cursor:'pointer'}}>View recipe</summary>
+                    <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',marginTop:10,color:t.text}}>{item.description}</div>
+                  </details> :
+                  <div style={{fontSize:12,color:t.textDim,lineHeight:1.5,marginBottom:6}}>{item.description}</div>)}
                             {item.file_url && (
                               <a href={item.file_url} target="_blank" rel="noreferrer"
                                 style={{display:'inline-flex',alignItems:'center',gap:4,fontSize:12,fontWeight:700,color:t.teal,textDecoration:'none',background:t.tealDim,border:'1px solid '+alpha(t.teal, 19),padding:'5px 12px',borderRadius:8}}>

@@ -2061,13 +2061,41 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
   const blocksForDay = (day: string) => scheduled.filter(b => b.day_of_week === day).sort((a,b) => a.order_index - b.order_index)
   const exCount = (block: any) => (block.block_exercises || []).length
 
-  const assignDay = async (blockId: string, day: string | null) => {
-    setSaving(true)
-    await supabase.from('workout_blocks').update({ day_of_week: day }).eq('id', blockId)
-    onBlocksChange(blocks.map(b => b.id === blockId ? { ...b, day_of_week: day } : b))
+  const [dragging, setDragging] = useState<string|null>(null)
+  const [hoverDay, setHoverDay] = useState('')
+  const [pending, setPending] = useState<{ block:any, day:string|null }|null>(null)
+  const [moveError, setMoveError] = useState('')
+  const assignDay = (id:string, day:string|null) => {
+    const block = weekBlocks.find(b=>b.id===id)
+    if (saving || !block || block.day_of_week===day) return
     setAssigning(null)
-    setSaving(false)
+    setMoveError('')
+    setPending({ block, day })
   }
+  const saveDay = async () => {
+    if (!pending || saving) return
+    const { block, day } = pending
+    setSaving(true)
+    try {
+      const query = supabase.from('workout_blocks').update({ day_of_week:day })
+        .eq('id',block.id).eq('program_id',programId).eq('week_number',activeWeek)
+      const { data, error } = await (block.day_of_week == null ? query.is('day_of_week',null) : query.eq('day_of_week',block.day_of_week)).select('id').single()
+      if (error || !data) throw new Error(error?.message || 'Refresh the program and try again.')
+      onBlocksChange(blocks.map(b => b.id===block.id ? { ...b, day_of_week:day } : b))
+      setPending(null)
+    } catch (err:any) { setMoveError(err.message) }
+    finally { setSaving(false) }
+  }
+  const dragProps = (id:string) => ({
+    draggable:!saving && !pending,
+    onDragStart:(e:React.DragEvent) => {
+      e.dataTransfer.effectAllowed='move'
+      e.dataTransfer.setData('text/plain',id)
+      setDragging(id)
+      setAssigning(null)
+    },
+    onDragEnd:()=>{setDragging(null);setHoverDay('')},
+  })
 
   return (
     <div style={{ maxWidth:1200, margin:'0 auto', padding:24, fontFamily:"'DM Sans',sans-serif" }}>
@@ -2076,17 +2104,23 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
       <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:20, flexWrap:'wrap' as const }}>
         <span style={{ fontSize:12, fontWeight:700, color:t.textMuted }}>Week:</span>
         {weeks.map((w,i) => (
-          <button key={w} onClick={()=>setActiveWeek(w)}
+          <button key={w} disabled={saving || !!pending} onClick={()=>{setAssigning(null);setActiveWeek(w)}}
             style={{ padding:'5px 14px', borderRadius:20, border:'1px solid '+(activeWeek===w?WEEK_COLORS[i%8]+'60':t.border), background:activeWeek===w?WEEK_COLORS[i%8]+'18':'transparent', color:activeWeek===w?WEEK_COLORS[i%8]:t.textMuted, fontSize:12, fontWeight:700, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", transition:'all 0.15s' }}>
             Week {w}
           </button>
         ))}
-        <button onClick={()=>onEditWeek(activeWeek)}
+        <button disabled={saving || !!pending} onClick={()=>onEditWeek(activeWeek)}
           style={{ marginLeft:'auto', padding:'5px 14px', borderRadius:20, border:'1px solid '+t.border, background:'transparent', color:t.textDim, fontSize:11, fontWeight:700, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
           ✏️ Edit in Builder
         </button>
       </div>
 
+      {pending ? <div style={{ border:'1px solid '+t.orange, padding:14, borderRadius:12, marginBottom:12, display:'flex', flexWrap:'wrap', alignItems:'center', gap:12 }}>
+        <strong style={{ flex:1, fontSize:14 }}>{pending.block.day_label || pending.block.name} · {pending.block.day_of_week || 'Unscheduled'} → {pending.day || 'Unscheduled'}</strong>
+        {moveError && <span role="alert" style={{ color:t.red }}>{moveError}</span>}
+        <button disabled={saving} onClick={()=>setPending(null)} style={{ color:t.textDim, background:'none', border:0, cursor:'pointer' }}>Cancel</button>
+        <button disabled={saving} onClick={saveDay} style={{ padding:'9px 18px', color:'#111', fontWeight:800, background:t.orange, cursor:'pointer', border:0, borderRadius:8 }}>{saving?'Saving…':'Save move'}</button>
+      </div> : <div style={{ fontSize:13, color:t.textDim, marginBottom:14 }}>Drag a workout onto a day, or choose a workout and then a day. These changes apply to the program plan.</div>}
       {/* 7-column grid */}
       <div style={{ display:'grid', gridTemplateColumns:'repeat(7,1fr)', gap:8, marginBottom:16 }}>
         {DAYS.map(day => (
@@ -2096,9 +2130,11 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
         ))}
         {DAYS.map(day => {
           const dayBlocks = blocksForDay(day)
-          const isTarget = assigning !== null
+          const isTarget = !!assigning || hoverDay===day
           return (
             <div key={day}
+              onDragOver={e=>{if (dragging) { e.preventDefault(); setHoverDay(day) }}}
+              onDrop={e=>{e.preventDefault(); if (dragging) assignDay(dragging,day); setHoverDay(''); setDragging(null)}}
               onClick={() => { if (assigning) assignDay(assigning, day) }}
               style={{ minHeight:120, background: isTarget ? t.tealDim : t.surface, border:'1px solid '+(isTarget?t.teal+'60':t.border), borderRadius:10, padding:'8px', cursor:isTarget?'pointer':'default', transition:'all 0.15s' }}>
               {dayBlocks.length === 0 && isTarget && (
@@ -2107,7 +2143,9 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
                 </div>
               )}
               {dayBlocks.map(block => (
-                <div key={block.id} style={{ background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:8, padding:'8px 10px', marginBottom:6, position:'relative' as const }}>
+                <div key={block.id} {...dragProps(block.id)} style={{ cursor:'grab', background:t.surfaceHigh, border:'1px solid '+(assigning===block.id?t.teal:t.border), borderRadius:8, padding:'8px 10px', marginBottom:6, position:'relative' as const }}>
+                  <button disabled={!!pending} onClick={e=>{e.stopPropagation();setAssigning(assigning===block.id?null:block.id)}}
+                    style={{ background:'none', padding:0, marginBottom:6, color:t.textDim, border:0, fontSize:11, cursor:'pointer' }}>⠿ Move</button>
                   <div style={{ fontSize:11, fontWeight:800, color:t.teal, marginBottom:3, paddingRight:16 }}>{block.day_label || block.name}</div>
                   <div style={{ fontSize:10, color:t.textMuted, marginBottom:4 }}>{exCount(block)} exercise{exCount(block)!==1?'s':''}</div>
                   {(block.block_exercises||[]).slice(0,3).map((ex:any,i:number) => (
@@ -2116,7 +2154,7 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
                     </div>
                   ))}
                   {exCount(block) > 3 && <div style={{ fontSize:9, color:t.textMuted, marginTop:2 }}>+{exCount(block)-3} more</div>}
-                  <button onClick={e=>{ e.stopPropagation(); assignDay(block.id, null) }}
+                  <button disabled={!!pending} onClick={e=>{ e.stopPropagation(); assignDay(block.id, null) }}
                     style={{ position:'absolute', top:5, right:6, background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:11, lineHeight:1, padding:2 }} title="Remove">✕</button>
                 </div>
               ))}
@@ -2150,8 +2188,8 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
         ) : (
           <div style={{ display:'flex', gap:10, flexWrap:'wrap' as const }}>
             {unscheduled.map(block => (
-              <div key={block.id}
-                onClick={() => setAssigning(assigning===block.id ? null : block.id)}
+              <div key={block.id} {...dragProps(block.id)}
+                onClick={() => { if (!pending) setAssigning(assigning===block.id ? null : block.id) }}
                 style={{ background:assigning===block.id?t.tealDim:t.surface, border:'1px solid '+(assigning===block.id?t.teal:t.border), borderRadius:12, padding:'12px 16px', cursor:'pointer', minWidth:160, transition:'all 0.15s' }}>
                 <div style={{ fontSize:13, fontWeight:800, color:assigning===block.id?t.teal:t.text, marginBottom:3 }}>{block.day_label || block.name}</div>
                 <div style={{ fontSize:11, color:t.textMuted, marginBottom:6 }}>{exCount(block)} exercise{exCount(block)!==1?'s':''}</div>

@@ -32,7 +32,7 @@ function harness(options = {}) {
     useCallback: fn => fn,
     useEffect: fn => { const cleanup = fn(); if (cleanup) state.cleanups.push(cleanup) },
     loadRequest:{ current:0 }, refreshBlocked:false,
-    search:'quad', filterMuscle:'Quads', filterPattern:'squat', filterVideo:'missing', filterDetail:'missing', page:2, PAGE_SIZE:25,
+    search:'quad', filterMuscle:'Quads', filterEquipment:'Barbell', filterPattern:'squat', filterVideo:'missing', filterDetail:'missing', page:2, PAGE_SIZE:25,
     setLoading: value => { state.loading = value }, setLoadError: value => { state.errors.push(value) },
     setCoachId: value => { state.coachId = value }, setExercises: value => { state.rows = value },
     setTotal: value => { state.total = value }, setStats: value => { state.stats = value },
@@ -64,7 +64,7 @@ function harness(options = {}) {
 }
 {
   const h = harness(); await h.load()
-  assert.deepEqual(h.state.requests, [{ name:'get_coach_exercise_library', params:{ p_search:'quad', p_muscle:'Quads', p_pattern:'squat', p_video:'missing', p_detail:'missing', p_offset:25, p_limit:25 } }])
+  assert.deepEqual(h.state.requests, [{ name:'get_coach_exercise_library', params:{ p_search:'quad', p_muscle:'Quads', p_equipment:'Barbell', p_pattern:'squat', p_video:'missing', p_detail:'missing', p_offset:25, p_limit:25 } }])
   assert.equal(h.state.rows[0].name, 'New row'); assert.equal(h.state.coachId, 'coach')
   assert.equal(h.state.total, 1211); assert.deepEqual(plain(h.state.stats), stats)
   assert.equal(h.state.loading, false); assert.equal(h.state.errors.at(-1), null); cases++

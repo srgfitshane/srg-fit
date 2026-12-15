@@ -21,6 +21,7 @@ type CalItem = {
   title: string
   date: string
   start_at?: string
+  videoUrl?: string
   end_at?: string
   color: string
   icon: string
@@ -162,11 +163,12 @@ export default function ClientCalendarPage() {
         const merged: CalItem[] = []
         for (const e of calEvts||[]) {
           const color = e.color || '#8b5cf6'
+          const videoUrl = e.all_day && e.event_type==='note' && e.location?.startsWith('https://') ? e.location : undefined
           merged.push({
             id: e.id, title: e.title,
             date: e.start_at.split('T')[0],
-            start_at: e.start_at, end_at: e.end_at,
-            color, icon: '📅', label: e.event_type || 'Event',
+            start_at: e.all_day ? undefined : e.start_at, end_at: e.end_at, videoUrl,
+            color, icon: videoUrl ? '▶' : '📅', label: videoUrl ? 'Video' : e.event_type || 'Event',
             type: 'calendar', description: e.description,
           })
         }
@@ -469,6 +471,8 @@ export default function ClientCalendarPage() {
                         {e.mood && <span style={{ fontSize:16 }}>{MOOD_ICONS[e.mood]||''}</span>}
                       </div>
                     )}
+                    {e.videoUrl && <a href={e.videoUrl} target="_blank" rel="noopener noreferrer"
+                      style={{ display:'block', textAlign:'center', padding:12, marginTop:10, borderRadius:10, fontSize:14, fontWeight:800, background:t.teal, color:t.bg }}>Watch video ↗</a>}
                     {e.description && (
                       <div style={{ fontSize:12, color:t.textMuted, lineHeight:1.6, borderTop:'1px solid '+t.border, paddingTop:8, marginTop: e.session_rpe ? 0 : 0 }}>
                         📌 {e.description}

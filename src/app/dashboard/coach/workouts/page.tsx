@@ -98,6 +98,8 @@ export default function CoachWorkoutsPage() {
   const [slotFilterValue, setSlotFilterValue] = useState('')
   const [swapIdx,      setSwapIdx]      = useState<number|null>(null) // index being swapped
   const [pendingRole,  setPendingRole]  = useState<'warmup'|'main'|'cooldown'|'finisher'>('main')
+  const [dragIndex, setDragIndex] = useState<number|null>(null)
+  const [dropIndex, setDropIndex] = useState<number|null>(null)
   const [editingBuildEx, setEditingBuildEx] = useState<number|null>(null)
   const [groupingBuildEx, setGroupingBuildEx] = useState<number|null>(null)
   const [buildGroupTypes, setBuildGroupTypes] = useState<Record<string,string>>({})
@@ -117,7 +119,8 @@ export default function CoachWorkoutsPage() {
     if (clientId) {
       setAutoAssignClient(clientId)
       setAutoAssignDate(date)
-      setAutoAssignReturn(ret)
+      const calendarPath = `/dashboard/coach/clients/${clientId}?tab=calendar`
+      setAutoAssignReturn(ret===calendarPath+'&schedule_date='+date ? ret : calendarPath)
       openNew()
     }
   }, [])
@@ -261,17 +264,30 @@ export default function CoachWorkoutsPage() {
     setBuildExercises(prev => prev.filter((_,i)=>i!==idx).map((e,i)=>({...e,order_index:i})))
   }
 
-  function moveEx(idx: number, dir: -1|1) {
-    const next = idx + dir
-    if (next < 0 || next >= buildExercises.length) return
-    setBuildExercises(prev => {
-      const arr = [...prev]
-      ;[arr[idx], arr[next]] = [arr[next], arr[idx]]
-      return arr.map((e,i) => ({...e, order_index: i}))
-    })
+  // Reorder only within the displayed group so dragging never breaks a superset.
+  function moveEx(from:number, to:number | undefined) {
+    if (to == null || from===to || saving) return
+    const group = buildExercises[from].superset_group?.trim() || ''
+    const positions = buildExercises.flatMap((ex,i) => (ex.superset_group?.trim() || '')===group ? [i] : [])
+    if (!positions.includes(to)) return
+    const rows = positions.map(i=>buildExercises[i])
+    rows.splice(positions.indexOf(to),0,...rows.splice(positions.indexOf(from),1))
+    const next = [...buildExercises]
+    positions.forEach((idx,i)=>{ next[idx] = { ...rows[i], order_index:idx } })
+    setBuildExercises(next)
+    setEditingBuildEx(null)
+    setGroupingBuildEx(null)
   }
 
   async function saveTemplate() {
+    try { await persistTemplate() }
+    catch {
+      setSaving(false)
+      alert('Could not confirm the save. Check your connection and calendar before retrying.')
+    }
+  }
+
+  async function persistTemplate() {
     if (!form.title.trim() || buildExercises.length === 0) return
     setSaving(true)
 
@@ -324,7 +340,8 @@ export default function CoachWorkoutsPage() {
       if (res.ok) {
         router.push(autoAssignReturn || '/dashboard/coach')
       } else {
-        alert('Save failed — please try again')
+        const failure = await res.json().catch(()=>null)
+        alert(failure?.error || 'Save failed — please try again')
         setSaving(false)
       }
       return
@@ -601,7 +618,7 @@ export default function CoachWorkoutsPage() {
           {view === 'build' && (
             <button onClick={saveTemplate} disabled={saving || !form.title.trim() || buildExercises.length === 0}
               style={{background:saving||!form.title.trim()||buildExercises.length===0?t.surfaceHigh:`linear-gradient(135deg,${t.teal},${t.teal}cc)`,border:'none',borderRadius:9,padding:'8px 18px',fontSize:12,fontWeight:800,color:saving||!form.title.trim()||buildExercises.length===0?t.textMuted:'#000',cursor:'pointer',fontFamily:"'DM Sans',sans-serif",transition:'all 0.2s'}}>
-              {saving ? 'Saving...' : editing ? '💾 Save Changes' : '✓ Save Workout'}
+              {saving ? 'Saving...' : editing ? '💾 Save Changes' : autoAssignClient ? 'Save & schedule · '+autoAssignDate : '✓ Save Workout'}
             </button>
           )}
         </div>
@@ -810,12 +827,20 @@ export default function CoachWorkoutsPage() {
 
                         {/* Exercises in group */}
                         <div style={{paddingLeft: isNamed ? 10 : 0, borderLeft: isNamed ? '2px solid '+gc+'30' : 'none'}}>
-                          {groupExes.map(({idx: i, ex}) => {
+                          {groupExes.map(({idx: i, ex}, row) => {
+                            const droppable = dragIndex!==null && groupExes.some(g=>g.idx===dragIndex) && dragIndex!==i
                             const roleMeta = ROLE_COLORS_WB[ex.exercise_role] || t.teal
                             const isEditing = editingBuildEx === i
                             return (
-                              <div key={i} style={{marginBottom:10}}>
+                              <div key={i}
+                                onDragOver={e=>{ if (droppable) {e.preventDefault();setDropIndex(i)} }}
+                                onDrop={e=>{e.preventDefault();if(droppable && dragIndex!==null)moveEx(dragIndex,i);setDragIndex(null);setDropIndex(null)}}
+                                style={{marginBottom:10, outline:dropIndex===i?'2px solid '+t.orange:undefined,borderRadius:8,opacity:dragIndex===i?0.5:1}}>
                                 <div style={{display:'flex',alignItems:'flex-start',gap:8}}>
+                                  {groupExes.length>1 && <span draggable={!saving} title="Drag to reorder within this group"
+                                    onDragStart={e=>{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',String(i));setDragIndex(i)}}
+                                    onDragEnd={()=>{setDragIndex(null);setDropIndex(null)}}
+                                    style={{cursor:'grab',color:t.textDim,fontSize:20,userSelect:'none'}}>⠿</span>}
                                   <div style={{paddingTop:2,flexShrink:0}}>
                                     <span style={{display:'inline-flex',alignItems:'center',padding:'2px 7px',borderRadius:5,fontSize:9,fontWeight:800,letterSpacing:'0.06em',textTransform:'uppercase' as const,background:roleMeta+'18',border:'1px solid '+roleMeta+'40',color:roleMeta}}>
                                       {ROLE_LABELS_WB[ex.exercise_role] || ex.exercise_role}
@@ -865,8 +890,8 @@ export default function CoachWorkoutsPage() {
                                   </div>
                                   <div style={{display:'flex',gap:4,flexShrink:0}}>
                                     <div style={{display:'flex',flexDirection:'column',gap:2}}>
-                                      <button onClick={()=>moveEx(i,-1)} style={{background:t.tealDim,border:'1px solid '+t.teal+'40',borderRadius:5,padding:'2px 6px',fontSize:12,color:i===0?t.textMuted:t.teal,cursor:i===0?'default':'pointer',lineHeight:1}}>▲</button>
-                                      <button onClick={()=>moveEx(i,1)} style={{background:t.tealDim,border:'1px solid '+t.teal+'40',borderRadius:5,padding:'2px 6px',fontSize:12,color:i===buildExercises.length-1?t.textMuted:t.teal,cursor:i===buildExercises.length-1?'default':'pointer',lineHeight:1}}>▼</button>
+                                      <button disabled={!groupExes[row-1]} onClick={()=>moveEx(i,groupExes[row-1]?.idx)} style={{background:t.tealDim,border:'1px solid '+t.teal+'40',borderRadius:5,padding:'2px 6px',fontSize:12,color:!groupExes[row-1]?t.textMuted:t.teal,cursor:!groupExes[row-1]?'default':'pointer',lineHeight:1}}>▲</button>
+                                      <button disabled={!groupExes[row+1]} onClick={()=>moveEx(i,groupExes[row+1]?.idx)} style={{background:t.tealDim,border:'1px solid '+t.teal+'40',borderRadius:5,padding:'2px 6px',fontSize:12,color:!groupExes[row+1]?t.textMuted:t.teal,cursor:!groupExes[row+1]?'default':'pointer',lineHeight:1}}>▼</button>
                                     </div>
                                     <button onClick={()=>setEditingBuildEx(isEditing?null:i)}
                                       style={{background:t.surfaceHigh,border:'none',borderRadius:6,padding:'4px 8px',fontSize:10,color:t.textDim,cursor:'pointer',fontFamily:"'DM Sans',sans-serif"}}>
