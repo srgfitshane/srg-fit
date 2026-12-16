@@ -32,29 +32,162 @@ const t = {
   text:"#eeeef8", textMuted:"#5a5a78", textDim:"#8888a8",
 }
 
-// 7 tabs, down from 10: Goals + Metrics + Pulse & Journal merged into
-// Progress (they're all "how is this client trending" views); Intake
-// folded into Overview behind a disclosure (one-time reference).
 const TABS = [
-  { id:'overview',  label:'Overview',  icon:'👤', inPersonOnly: false },
-  { id:'program',   label:'Program',   icon:'📋', inPersonOnly: false },
-  { id:'calendar',  label:'Calendar',  icon:'📅', inPersonOnly: false },
-  { id:'nutrition', label:'Nutrition', icon:'🥦', inPersonOnly: false },
-  { id:'checkins',  label:'Check-ins', icon:'✓',  inPersonOnly: true  },
-  { id:'progress',  label:'Progress',  icon:'📈', inPersonOnly: false },
-  { id:'messages',  label:'Messages',  icon:'💬', inPersonOnly: true  },
+  { id:'overview', icon:'👤', label:'Overview' },
+  { id:'program', icon:'📋', label:'Program' },
+  { id:'calendar', icon:'📅', label:'Calendar' },
+  { id:'nutrition', icon:'🥦', label:'Nutrition' },
+  { id:'checkins', icon:'📩', label:'Check-ins', online:true },
+  { id:'progress', icon:'📈', label:'Progress' },
+  { id:'messages', icon:'💬', label:'Messages', online:true },
+  { id:'notes', icon:'📝', label:'Notes' },
+  { id:'settings', icon:'🔧', label:'Settings' },
 ]
 
-// Old deep links / bookmarks used the pre-merge tab ids.
 const LEGACY_TAB_MAP: Record<string, string> = {
   goals: 'progress', metrics: 'progress', pulse: 'progress', intake: 'overview',
 }
 
+const icons = {
+  training: 'M3 9v6m3-9v12m12-12v12m3-9v6M6 12h12M1 12h2m18 0h2',
+  food: 'M4 3v6q0 3 3 3t3-3V3M7 3v18m12 0V3q-5 3-5 11h5',
+  pulse: 'M2 12h5l3-8 4 16 3-8h5',
+  check: 'M9 4H6a2 2 0 00-2 2v14a1 1 0 001 1h14a1 1 0 001-1V6a2 2 0 00-2-2h-3M9 2h6v4H9zM8 13l3 3 5-6',
+  goals: 'M21 12a9 9 0 11-9-9m5 9a5 5 0 11-5-5m0 5 9-9m-4 0v4h4',
+  notes: 'M4 4h10m-10 0v16h16V10M9 15l1-4L19 2l3 3-9 9z',
+  person: 'M16 8a4 4 0 11-8 0 4 4 0 018 0zM4 21a8 7 0 0116 0',
+  message: 'M6 4h12a3 3 0 013 3v8a3 3 0 01-3 3H9l-6 4V7a3 3 0 013-3zM7 9h10m-10 4h6',
+  bell: 'M18 9a6 6 0 00-12 0c0 6-3 6-3 8h18c0-2-3-2-3-8M10 21h4',
+  search: 'M17 10a7 7 0 11-14 0 7 7 0 0114 0zM15 15l6 6',
+  trend: 'M3 18l6-7 4 4 8-10m-7 0h7v7',
+  clock: 'M21 12a9 9 0 11-18 0 9 9 0 0118 0zM12 7v5l4 2',
+  arrow: 'M9 5l7 7-7 7',
+  list: 'M4 6h16M4 12h16M4 18h16',
+}
+
+function Mark({ name, size = 18 }: { name: keyof typeof icons; size?: number }) {
+  return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" stroke="currentColor" fill="none" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d={icons[name]}/></svg>
+}
+
+function Heading({ icon, label, color = t.teal, action, onClick, detail }: {
+  icon: keyof typeof icons; label:string; color?:string; action?:string; onClick?:()=>void; detail?:string
+}) {
+  return <div className="cd-heading">
+    <span className="cd-mark" style={{ color, background:alpha(color, 12) }}><Mark name={icon}/></span>
+    <h2>{label}</h2>
+    {detail && <span className="cd-detail">{detail}</span>}
+    {action && <button className="cd-link" onClick={onClick}>{action}<Mark name="arrow" size={13}/></button>}
+  </div>
+}
+
+function clientName(c:any):string {
+  return c.profile?.full_name?.trim() || c.display_name?.trim() || 'Unnamed client'
+}
+
+function Avatar({ person }: { person:any }) {
+  const [broken, setBroken] = useState(false)
+  const parts = clientName(person).split(/\s+/)
+  const initials = (parts[0][0] + (parts.length > 1 ? parts[parts.length-1][0] : '')).toUpperCase()
+  return <span aria-hidden="true" className="cd-avatar">
+    {person.avatar && !broken ? <img src={person.avatar} alt="" loading="lazy" onError={()=>setBroken(true)}/> : initials}
+  </span>
+}
+
+function trainingLabel(type:string) {
+  return type === 'in_person' ? 'In person' : type === 'hybrid' ? 'Hybrid' : 'Remote'
+}
+
+function ClientRoster({ coachId, client }: { coachId:string; client:any }) {
+  const [people, setPeople] = useState<any[]>([])
+  const [search, setSearch] = useState('')
+  const [error, setError] = useState(false)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    let ignore = false
+    const db = createClient()
+    const load = async () => {
+      const { data, error } = await db.from('clients')
+        .select('id, display_name, training_type, paused, flagged, profile:profiles!clients_profile_id_fkey(full_name, avatar_url)')
+        .eq('coach_id', coachId).neq('archived', true)
+      if (error) throw error
+      const rows = await Promise.all((data || []).map(async (c:any) => ({
+        ...c, avatar:c.profile?.avatar_url ? await resolveSignedMediaUrl(db, 'avatars', c.profile.avatar_url) : null,
+      })))
+      if (!ignore) setPeople(rows.sort((a,b)=>clientName(a).localeCompare(clientName(b))))
+    }
+    load().catch(()=>{ if (!ignore) setError(true) })
+    return () => { ignore = true }
+  }, [coachId])
+  const filtered = people.filter(c => clientName(c).toLowerCase().includes(search.trim().toLowerCase()))
+  return <aside className="cd-rail" aria-label="Client list">
+    <a className="cd-home" href="/dashboard/coach"><img alt="SRG Fit" src="/icon-192.png"/>Coach dashboard</a>
+    <button className="cd-switch" aria-label="Switch client" aria-expanded={open} onClick={()=>setOpen(!open)}><Mark name="list"/>{open?'Close list':'Switch client'}</button>
+    <div className={'cd-people'+(open?' is-open':'')}>
+      <div className="cd-rail-heading">Clients <small>{people.length || ''}</small></div>
+      <label className="cd-search"><Mark name="search"/><input type="search" placeholder="Search clients" aria-label="Search clients" value={search} onChange={e=>setSearch(e.target.value)}/></label>
+      <nav aria-label="Switch client">
+        {filtered.map(c => {
+          const current = c.id === client.id
+          const row = current ? client : c
+          return <a key={c.id} href={'/dashboard/coach/clients/'+c.id} aria-current={current?'page':undefined}>
+            <Avatar person={row}/>
+            <span><strong>{clientName(row)}</strong><small>{row.paused?'Paused':trainingLabel(row.training_type)}</small></span>
+            {row.flagged && <span title="Flagged" aria-label="Flagged" style={{color:t.orange}}>⚑</span>}
+          </a>
+        })}
+        {error ? <p role="alert">Couldn’t load the client list. Refresh to retry.</p> : people.length > 0 && !filtered.length && <p>No matching clients</p>}
+      </nav>
+    </div>
+  </aside>
+}
+
+function dateLabel(value:string) {
+  return new Date(value+'T12:00:00').toLocaleDateString('en-US',{month:'short', day:'numeric'})
+}
+
+function localDay(value?:string|null) {
+  if (!value) return ''
+  return value.length === 10 ? value : localDateStr(new Date(value))
+}
+
+function trainingWeek(workouts:any[], now:Date) {
+  const day = (offset:number) => localDateStr(new Date(now.getFullYear(), now.getMonth(), now.getDate()+offset))
+  const today = day(0)
+  const monday = -(now.getDay()+6)%7
+  const scheduled = workouts.filter(w=>w.scheduled_date && ['assigned','scheduled','completed','in_progress','skipped'].includes(w.status))
+  const days = Array.from({length:7}, (_,i)=>{
+    const date = day(monday+i)
+    return { date, sessions:scheduled.filter(w=>w.scheduled_date === date) }
+  })
+  const week = days.flatMap(d=>d.sessions)
+  const past = scheduled.filter(w=>w.scheduled_date >= day(-29) && w.scheduled_date <= today)
+  const planned = scheduled.filter(w=>['assigned','scheduled','in_progress'].includes(w.status))
+  const upcoming = planned.filter(w=>w.scheduled_date >= today).sort((a,b)=>a.scheduled_date.localeCompare(b.scheduled_date))
+  const completed = workouts.filter(w=>w.status === 'completed')
+    .sort((a,b)=>(b.completed_at || b.scheduled_date || '').localeCompare(a.completed_at || a.scheduled_date || ''))
+  return {
+    today, day, days, week, past, completed, next:upcoming[0],
+    upcoming:upcoming.filter(w=>w.scheduled_date <= day(6)),
+    overdue:planned.filter(w=>w.scheduled_date >= day(-7) && w.scheduled_date < today),
+  }
+}
+
+function fetchSessions(db:ReturnType<typeof createClient>, clientId:string) {
+  return db.from('workout_sessions')
+    .select('id, title, scheduled_date, status, completed_at, created_at, duration_seconds, session_rpe, mood, review_due_at, coach_reviewed_at, program:programs!workout_sessions_program_id_fkey(name)')
+    .eq('client_id', clientId).not('program_id','is',null).neq('status','template')
+    .order('scheduled_date', { ascending:false, nullsFirst:false })
+}
 
 export default function ClientDetail() {
+  const params = useParams()
+  const id = params.id as string
+  return <ClientPage key={id} clientId={id}/>
+}
+
+function ClientPage({clientId}:{clientId:string}) {
   const [coachId,  setCoachId]  = useState<string | null>(null)
   const [client,   setClient]   = useState<any>(null)
-  const [checkins, setCheckins] = useState<any[]>([])
   const [metrics,  setMetrics]  = useState<any[]>([])
   const [workouts, setWorkouts] = useState<any[]>([])
   const [expandedWorkout,    setExpandedWorkout]    = useState<string|null>(null)
@@ -142,18 +275,12 @@ export default function ClientDetail() {
   const [exerciseSearch, setExerciseSearch] = useState('')
   const [exerciseResults, setExerciseResults] = useState<{id:string,name:string}[]>([])
   const [exerciseSearching, setExerciseSearching] = useState(false)
-  const [activeTab, setActiveTab] = useState('overview')
-  // Intake profile disclosure on Overview (was its own tab).
-  const [intakeOpen, setIntakeOpen] = useState(false)
   const [flagNote, setFlagNote] = useState('')
   const [showFlag, setShowFlag] = useState(false)
   const [coachNotes, setCoachNotes] = useState('')
   const [notesSaved, setNotesSaved] = useState(false)
   const [clientGender, setClientGender] = useState('')
-  const [genderSaved, setGenderSaved] = useState(false)
   const [trainingType, setTrainingType] = useState('remote')
-  const [trainingTypeSaved, setTrainingTypeSaved] = useState(false)
-  const [trainingTypeSaving, setTrainingTypeSaving] = useState(false)
   const [perms, setPerms] = useState({ show_nutrition:true, show_macros:true, show_body_metrics:true, show_progress_photos:true })
   const [forms,        setForms]        = useState<any[]>([])
   const [showAssignForm, setShowAssignForm] = useState(false)
@@ -163,38 +290,72 @@ export default function ClientDetail() {
   const [assignedDone,   setAssignedDone]   = useState(false)
   const [resending,      setResending]      = useState(false)
   const [resendDone,     setResendDone]     = useState(false)
+  const [showActions, setShowActions] = useState(false)
   const [showReportMenu, setShowReportMenu] = useState(false)
-  const router   = useRouter()
-  const params   = useParams()
+  const [settingsSaving, setSettingsSaving] = useState(false)
+  const [settingsSaved, setSettingsSaved] = useState(false)
+  const [savingNotes, setSavingNotes] = useState(false)
+  const [saveError, setSaveError] = useState('')
+  const [loadError, setLoadError] = useState(false)
+  const [trainingError, setTrainingError] = useState(false)
+  const [summaryError, setSummaryError] = useState(false)
+  const [sessionNotes, setSessionNotes] = useState<Array<{id:string;content:string;note_date:string|null;created_at:string}>>([])
+  const router = useRouter()
   const searchParams = useSearchParams()
   const supabase = createClient()
-  const clientId = params.id as string
+  const tabs = TABS.filter(tab=>!(tab.online && client?.training_type === 'in_person'))
+  const rawTab = searchParams?.get('tab') || 'overview'
+  const [intakeOpen, setIntakeOpen] = useState(rawTab === 'intake')
+  const activeTab = tabs.find(tab=>tab.id === (LEGACY_TAB_MAP[rawTab] || rawTab))?.id || 'overview'
+  const target = useRef('')
+  const lastTab = useRef(activeTab)
+  const draftKey = 'client-notes:'+coachId+':'+clientId
 
-  // Tab persistence -- read ?tab=X on mount so reload, browser back/forward,
-  // and shareable URLs all land on the right tab. Skips hydration concerns
-  // by syncing in an effect rather than initializing state from window.
-  useEffect(() => {
-    const raw = searchParams?.get('tab')
-    const queryTab = raw ? (LEGACY_TAB_MAP[raw] || raw) : null
-    if (queryTab && TABS.some(tt => tt.id === queryTab) && queryTab !== activeTab) {
-      setActiveTab(queryTab)
-    }
-  // run only on mount; subsequent URL changes from this page push their own state
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  function openTab(tab:string, anchor = '', date = '') {
+    target.current = anchor
+    const query = new URLSearchParams(searchParams?.toString())
+    query.set('tab', tab)
+    if (date) query.set('schedule_date', date)
+    else query.delete('schedule_date')
+    router.replace('/dashboard/coach/clients/'+clientId+'?'+query.toString(), {scroll:false})
+  }
 
-  // Push activeTab back to the URL whenever it changes, so refresh / share
-  // / back-forward stays sticky. router.replace + scroll:false avoids any
-  // visible navigation effect.
-  useEffect(() => {
-    if (!clientId) return
-    const current = searchParams?.get('tab')
-    if (current === activeTab) return
-    const qs = new URLSearchParams(searchParams?.toString() || '')
-    qs.set('tab', activeTab)
-    router.replace(`/dashboard/coach/clients/${clientId}?${qs.toString()}`, { scroll: false })
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, clientId])
+  useEffect(()=>{
+    if (loading) return
+    document.querySelector('.cd-tabs [aria-current]')?.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'})
+    if (target.current) document.getElementById(target.current)?.scrollIntoView({block:'start'})
+    else if (activeTab !== lastTab.current) window.scrollTo({top:0, behavior:'instant'})
+    target.current = ''
+    setSaveError('')
+    const refresh = ['calendar','program'].includes(lastTab.current) && activeTab !== lastTab.current
+    lastTab.current = activeTab
+    if (!refresh) return
+    let ignore = false
+    fetchSessions(supabase, clientId).then(({data, error})=>{
+      if (ignore) return
+      setTrainingError(!!error)
+      if (!error) setWorkouts(data || [])
+    })
+    return () => { ignore = true }
+  }, [activeTab, loading, clientId, supabase])
+
+  useEffect(()=>{
+    if (!showActions) return
+    const dismiss = (event:KeyboardEvent)=>{ if (event.key === 'Escape') setShowActions(false) }
+    window.addEventListener('keydown',dismiss)
+    return ()=>window.removeEventListener('keydown',dismiss)
+  }, [showActions])
+
+  // Only the unsaved portion belongs on this device. Keep each coach/client pair isolated.
+  useEffect(()=>{
+    if (loading || !coachId || !client) return
+    const changed = coachNotes !== (client.coach_notes || '')
+    try {
+      if (changed || noteRaw || noteStructured) {
+        localStorage.setItem(draftKey,JSON.stringify({ notes:changed ? coachNotes : undefined, noteRaw, noteStructured }))
+      } else localStorage.removeItem(draftKey)
+    } catch { /* Storage may be disabled */ }
+  }, [loading, coachId, client, draftKey, coachNotes, noteRaw, noteStructured])
 
   async function searchExercises(query: string) {
     if (!query.trim()) { setExerciseResults([]); return }
@@ -223,13 +384,22 @@ export default function ClientDetail() {
       if (!user) { router.push('/login'); return }
       setCoachId(user.id)
 
-      const { data: clientData } = await supabase
+      const { data: clientData, error: clientError } = await supabase
         .from('clients')
-        .select('*, display_name, client_type, training_type, contact_email, contact_phone, profile:profiles!clients_profile_id_fkey(full_name, email, avatar_url)')
-        .eq('id', clientId)
+        .select('*, profile:profiles!clients_profile_id_fkey(full_name, email, avatar_url)')
+        .eq('id', clientId).eq('coach_id',user.id)
         .single()
-      setClient(clientData)
-      if (clientData?.coach_notes) setCoachNotes(clientData.coach_notes)
+      if (clientError || !clientData) throw new Error('Client unavailable')
+      const avatar = clientData.profile?.avatar_url ? await resolveSignedMediaUrl(supabase, 'avatars', clientData.profile.avatar_url) : null
+      setClient({...clientData,avatar})
+      let notes = clientData.coach_notes || ''
+      try {
+        const draft = JSON.parse(localStorage.getItem('client-notes:'+user.id+':'+clientId) || 'null')
+        if (typeof draft?.notes === 'string') notes = draft.notes
+        if (typeof draft?.noteRaw === 'string') setNoteRaw(draft.noteRaw)
+        if (typeof draft?.noteStructured?.headline === 'string') setNoteStructured(draft.noteStructured)
+      } catch { /* Storage may be disabled */ }
+      setCoachNotes(notes)
       if (clientData?.gender) setClientGender(clientData.gender)
       if (clientData?.training_type) setTrainingType(clientData.training_type)
       setPerms({ show_nutrition: clientData?.show_nutrition ?? true, show_macros: clientData?.show_macros ?? true, show_body_metrics: clientData?.show_body_metrics ?? true, show_progress_photos: clientData?.show_progress_photos ?? true })
@@ -237,29 +407,28 @@ export default function ClientDetail() {
       // Fire all secondary queries in parallel
       const [
         { data: formData },
-        { data: checkinData },
-        { data: metricsData },
-        { data: workoutData },
-        { data: nutritionData },
-        { data: programData },
-        { data: pulseData },
+        { data: metricsData, error: metricsError },
+        { data: workoutData, error: workoutError },
+        { data: nutritionData, error: nutritionError },
+        { data: programData, error: programError },
+        { data: pulseData, error: pulseError },
         { data: journalData },
         { data: intakeData },
         { data: schedData },
-        { data: assignData },
-        { data: activityData },
+        { data: assignData, error: assignError },
+        { data: activityData, error: activityError },
         { data: macroData },
-        { data: nutritionLogsData },
+        { data: nutritionLogsData, error: nutritionLogsError },
         { data: recentMealData },
+        { data: noteData, error: notesError },
       ] = await Promise.all([
         supabase.from('onboarding_forms').select('id,title,form_type,is_default,is_checkin_type').eq('coach_id', user.id),
-        supabase.from('client_form_assignments').select('id, completed_at, response, coach_response, coach_response_video_url, coach_response_gif_url').eq('client_id', clientId).not('checkin_schedule_id', 'is', null).eq('status', 'completed').order('completed_at', { ascending: false }).limit(50),
         supabase.from('metrics').select('*').eq('client_id', clientId).order('logged_date', { ascending: false }).limit(60),
-        supabase.from('workout_sessions').select('*').eq('client_id', clientId).not('program_id','is',null).order('scheduled_date', { ascending: false }).limit(100),
-        supabase.from('nutrition_plans').select('*').eq('client_id', clientId).eq('is_active', true).single(),
-        supabase.from('programs').select('*').eq('client_id', clientId).eq('is_template', false).order('created_at', { ascending: false }).limit(1).single(),
+        fetchSessions(supabase,clientId),
+        supabase.from('nutrition_plans').select('*').eq('client_id', clientId).eq('is_active', true).maybeSingle(),
+        supabase.from('programs').select('*').eq('client_id', clientId).eq('is_template', false).eq('status','active').order('created_at', { ascending: false }).limit(1).maybeSingle(),
         supabase.from('daily_checkins').select('*').eq('client_id', clientId).order('checkin_date', { ascending: false }).limit(30),
-        supabase.from('journal_entries').select('*').eq('client_id', clientData.profile_id).eq('is_private', false).order('entry_date', { ascending: false }).limit(30),
+        clientData.profile_id ? supabase.from('journal_entries').select('*').eq('client_id', clientData.profile_id).eq('is_private', false).order('entry_date', { ascending: false }).limit(30) : Promise.resolve({data:[]}),
         supabase.from('client_intake_profiles').select('*').eq('client_id', clientId).single(),
         supabase.from('check_in_schedules').select('*').eq('client_id', clientId).eq('coach_id', user.id).order('created_at', { ascending: false }).limit(1).single(),
         supabase.from('client_form_assignments').select('*, form:onboarding_forms(title)').eq('client_id', clientId).not('checkin_schedule_id', 'is', null).order('assigned_at', { ascending: false }).limit(20),
@@ -267,10 +436,12 @@ export default function ClientDetail() {
         supabase.from('food_entries').select('logged_at,calories,protein_g,carbs_g,fat_g').eq('client_id', clientId).gte('logged_at', new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString()).order('logged_at', { ascending: true }),
         supabase.from('nutrition_daily_logs').select('log_date, total_calories, total_protein').eq('client_id', clientId).gte('log_date', localDateStr(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000))).order('log_date', { ascending: false }),
         supabase.from('food_entries').select('id, meal_time, food_name, serving_size, calories, protein_g, fiber_g, photo_url, source, logged_at').eq('client_id', clientId).gte('logged_at', new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()).order('logged_at', { ascending: false }).limit(100),
+        supabase.from('coach_notes').select('id, content, note_date, created_at').eq('coach_id',user.id).eq('client_id',clientId).order('created_at',{ascending:false}).limit(10),
       ])
+      setSessionNotes(noteData || [])
+      setTrainingError(!!workoutError)
 
       setForms(formData || [])
-      setCheckins(checkinData || [])
       setMetrics(metricsData || [])
       setWorkouts(workoutData || [])
       setNutritionPlan(nutritionData || null)
@@ -328,7 +499,7 @@ export default function ClientDetail() {
 
       // Pull questions for the latest check-in's form so the Overview panel
       // can resolve maps_to-keyed and UUID-keyed responses uniformly.
-      const latestAssign = (assignData || [])[0]
+      const latestAssign = (assignData || []).find((a:any)=>a.status === 'completed')
       if (latestAssign?.form_id) {
         const { data: latestQs } = await supabase
           .from('onboarding_questions')
@@ -340,22 +511,23 @@ export default function ClientDetail() {
       }
 
       // Load pending call requests
-      const { data: callData } = await supabase
+      const { data: callData, error: callError } = await supabase
         .from('call_requests').select('*')
         .eq('client_id', clientId).eq('status','pending')
         .order('created_at', { ascending: false })
       setCallRequests(callData || [])
 
       // Load active goals
-      const { data: goalsData } = await supabase
+      const { data: goalsData, error: goalsError } = await supabase
         .from('client_goals').select('*')
         .eq('client_id', clientId)
         .order('created_at', { ascending: false })
       setGoals(goalsData || [])
 
+      setSummaryError(!!(assignError || nutritionLogsError || goalsError || callError || notesError || metricsError || pulseError || activityError || nutritionError || programError))
       setLoading(false)
     }
-    load()
+    load().catch(()=>{setLoadError(true);setLoading(false)})
   }, [clientId])
 
   const assignForm = async () => {
@@ -400,12 +572,41 @@ export default function ClientDetail() {
     }
   }
 
-  const saveAndBack = async () => {
-    if (coachNotes.trim()) {
-      const { error } = await supabase.from('clients').update({ coach_notes: coachNotes }).eq('id', clientId)
-      if (error) { alert('Could not save notes: ' + error.message); return }
-    }
-    router.push('/dashboard/coach')
+  async function saveNotes(back = false) {
+    if (savingNotes) return
+    setSavingNotes(true)
+    setSaveError('')
+    try {
+      const {data,error} = await supabase.from('clients').update({coach_notes:coachNotes})
+        .eq('id',clientId).eq('coach_id',coachId).select('id').single()
+      if (error || !data) throw new Error(error?.message || 'Client unavailable')
+      setClient((c:any)=>({...c, coach_notes:coachNotes}))
+      setNotesSaved(true)
+      if (back) router.push('/dashboard/coach')
+    } catch (e:any) {
+      setSaveError('Could not save notes. '+e.message)
+    } finally { setSavingNotes(false) }
+  }
+
+  async function saveSettings() {
+    if (settingsSaving) return
+    setSettingsSaving(true)
+    setSaveError('')
+    try {
+      const patch:Record<string, string | boolean | null> = {}
+      if (trainingType !== (client.training_type || 'remote')) patch.training_type = trainingType
+      if (clientGender !== (client.gender || '')) patch.gender = clientGender || null
+      for (const [key,value] of Object.entries(perms)) {
+        if (value !== (client[key] ?? true)) patch[key] = value
+      }
+      const {data,error} = await supabase.from('clients').update(patch)
+        .eq('id',clientId).eq('coach_id',coachId).select('id').single()
+      if (error || !data) throw new Error(error?.message || 'Client unavailable')
+      setClient((c:any)=>({...c,...patch}))
+      setSettingsSaved(true)
+    } catch (e:any) {
+      setSaveError('Could not save settings. '+e.message)
+    } finally { setSettingsSaving(false) }
   }
 
   const handleFlag = async () => {
@@ -423,8 +624,9 @@ export default function ClientDetail() {
 
   const handleArchive = async () => {
     setActioning(true)
-    const { error } = await supabase.from('clients').update({ active: false }).eq('id', clientId)
-    if (error) { setActioning(false); alert('Could not archive client: ' + error.message); return }
+    const { data, error } = await supabase.from('clients').update({active:false, archived:true, archived_at:new Date().toISOString()})
+      .eq('id', clientId).eq('coach_id',coachId).select('id').single()
+    if (error || !data) { setActioning(false); alert('Could not archive client. ' + (error?.message || 'Client unavailable')); return }
     router.push('/dashboard/coach')
   }
 
@@ -445,13 +647,12 @@ export default function ClientDetail() {
     </div>
   )
 
-  if (!client) return (
+  if (loadError || !client) return (
     <div style={{ background:t.bg, minHeight:'100vh', display:'flex', alignItems:'center', justifyContent:'center', fontFamily:"'DM Sans',sans-serif" }}>
-      <div style={{ color:t.red, fontSize:14, fontWeight:700 }}>Client not found</div>
+      <div style={{ color:t.red, fontSize:14, fontWeight:700 }} role="alert">Couldn’t load this client. <a style={{color:t.teal}} href="/dashboard/coach">Back to dashboard</a></div>
     </div>
   )
 
-  const initials = (client.profile?.full_name || client.display_name || '?').split(' ').map((n:string)=>n[0]).join('')
   const latestMetric = metrics[0]
   // Most-recent NON-NULL value per metric field. The Latest Metrics panel
   // was previously reading metrics[0] which is just the newest row -- if
@@ -470,7 +671,7 @@ export default function ClientDetail() {
     }
     return out
   })()
-  const latestCheckin = checkinAssignments[0] || null
+  const latestCheckin = checkinAssignments.find(a=>a.status === 'completed') || null
   const latestCheckinResponse = latestCheckin?.response || {}
 
   // Read a check-in answer by canonical maps_to key, with fallback to the
@@ -490,214 +691,401 @@ export default function ClientDetail() {
     return null
   }
 
+  const name = clientName(client)
+  const online = client.training_type !== 'in_person'
+  const status = client.archived ? 'Archived' : client.paused ? 'Paused' : client.active === false ? 'Inactive' : 'Active'
+  const training = trainingWeek(workouts, new Date())
+  const { today, day, completed, next } = training
+  const last = completed[0]
+  const lastSessionDay = localDay(last?.completed_at || last?.scheduled_date)
+  const latestActivity = [
+    localDay(client.last_checkin_at), localDay(client.last_active_at), lastSessionDay,
+    dailyPulse[0]?.checkin_date, localDay(latestCheckin?.completed_at), activities[0]?.activity_date,
+    metrics[0]?.logged_date, localDay(recentMeals[0]?.logged_at),
+  ].filter(d=>d && d <= today).sort().pop()
+  const activityText = !latestActivity ? 'No activity yet' : 'Last active '+(latestActivity === today ? 'today' : latestActivity === day(-1) ? 'yesterday' : dateLabel(latestActivity))
+  const activeGoals = goals.filter(g=>g.status === 'active')
+  const meals = nutritionLogs28d.filter(l=>l.log_date >= day(-6) && l.log_date <= today && Number(l.total_calories)>0)
+  const average = (key:'total_calories'|'total_protein')=>{
+    const entries = meals.filter(l=>l[key] != null)
+    return entries.length ? Math.round(entries.reduce((total,l)=>total+Number(l[key]),0)/entries.length) : null
+  }
+  const pulse = dailyPulse[0]
+  const unanswered = checkinAssignments.find(a=>a.status === 'completed' && !a.coach_response && !a.coach_response_video_url && !a.coach_response_gif_url && !a.coach_responded_at)
+  const reviewCount = completed.filter(w=>w.review_due_at && !w.coach_reviewed_at).length
+  const viewCheckin = (a:any) => {
+    if (a) setExpandedCheckin(a.id)
+    openTab('checkins', a ? 'checkin-'+a.id : '')
+  }
+  const actions:{text:string;label:string;go:()=>void}[] = []
+  if (client.flagged) actions.push({text:client.flag_note || 'You flagged this client.', label:'Unflag', go:handleUnflag})
+  if (online && callRequests.length) actions.push({text:callRequests.length === 1 ? 'A call request is waiting.' : callRequests.length+' call requests are waiting.', label:'View', go:()=>openTab('messages')})
+  if (online && unanswered) actions.push({text:'Check-in from '+dateLabel(localDay(unanswered.completed_at || unanswered.assigned_at))+' needs a reply.', label:'Review', go:()=>viewCheckin(unanswered)})
+  if (!trainingError && reviewCount) actions.push({text:reviewCount+(reviewCount === 1 ? ' workout is' : ' workouts are')+' ready for review.', label:'Reviews', go:()=>router.push('/dashboard/coach/reviews')})
+  if (!trainingError && training.overdue.length) {
+    const count = training.overdue.length
+    actions.push({text:count+(count === 1 ? ' unfinished workout' : ' unfinished workouts')+' in the past week.', label:'Calendar', go:()=>openTab('calendar','',training.overdue[0].scheduled_date)})
+  }
+  const notesDirty = coachNotes !== (client.coach_notes || '')
+  const settingsDirty = trainingType !== (client.training_type || 'remote') || clientGender !== (client.gender || '') ||
+    (Object.keys(perms) as (keyof typeof perms)[]).some(k=>perms[k] !== (client[k] ?? true))
+  const hasDraft = (tab:string) => (tab==='notes' && !!(notesDirty || noteRaw || noteStructured)) || (tab==='settings' && settingsDirty)
+  const recent = [
+    ...completed.map(w=>({id:w.id, title:w.title || 'Workout', date:localDay(w.completed_at || w.scheduled_date || w.created_at), sub:'Workout completed', icon:'💪'})),
+    ...activities.map(a=>({id:a.id, title:getClientActivityTitle(a), date:a.activity_date, sub:summarizeClientActivity(a).slice(0,2).join(' · ') || getClientActivityConfig(a.activity_type).label, icon:getClientActivityConfig(a.activity_type).icon})),
+  ].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,6)
+  const weights = metrics.filter(m=>m.weight != null && m.logged_date >= day(-27) && m.logged_date <= today).reverse()
+  const checkinStats = [
+    ['Weight',checkinValue('weight','weight_lbs')], ['Sleep',checkinValue('sleep_quality','sleep_hours','sleep')],
+    ['Stress',checkinValue('stress','stress_score','stress_level')], ['Energy',checkinValue('energy_score','energy','energy_level','motivation')],
+  ].filter(([,value])=>value != null)
+  const wins = checkinValue('wins')
+  const struggles = checkinValue('struggles')
+
   return (
     <>      <style>{`
         *{box-sizing:border-box;margin:0;padding:0;}
         body{background:${t.bg};}
-        /* Page-level overflow guard. The topbar row and client hero used to
-           force the document wider than the viewport on phones; once that
-           happened any position:fixed modal looked off-center because the
-           visible viewport had shifted. Belt-and-suspenders: hide x-overflow
-           on the wrapper AND give the topbar real wrapping behavior. */
-        .client-detail-root{overflow-x:hidden;max-width:100vw;}
-        .tab-content{padding:28px;max-width:1200px;margin:0 auto;}
-        .overview-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;}
-        .client-topbar{padding:0 28px;}
-        .client-topbar-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;flex:1;justify-content:flex-end;}
-        .client-hero-row{max-width:1200px;margin:0 auto;display:flex;align-items:center;gap:20px;flex-wrap:wrap;}
-        .client-hero-stats{display:flex;gap:12px;flex-wrap:wrap;}
-        @media(max-width:768px){
-          .tab-content{padding:14px 12px;}
-          .overview-grid{grid-template-columns:1fr!important;}
-          .client-topbar{padding:0 14px;height:auto!important;flex-wrap:wrap;padding-top:8px!important;padding-bottom:8px!important;}
-          .client-hero-row{padding:0!important;}
-          .tab-bar{padding:0 10px!important;}
-          .tab-item{padding:12px 12px!important;font-size:12px!important;}
-          .sticky-bar{padding:10px 12px!important;}
+        .client-detail-root{--line:#272a3d;--dim:#a6a9c2;--sheet:#121420;--accent:#43ddc7;display:flex;align-items:flex-start;max-width:100vw;overflow-x:clip;font-size:14px;line-height:1.45;}
+        .client-detail-root button,.client-detail-root a{font-family:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent;}
+        .client-detail-root button:disabled{cursor:default;opacity:.65;}
+        .client-detail-root button:focus-visible,.client-detail-root a:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;}
+        .client-detail-root svg{flex-shrink:0}
+        .cd-rail{position:sticky;top:0;width:clamp(224px,18vw,300px);background:#10121e;border-right:1px solid var(--line);height:100dvh;overflow:auto;flex-shrink:0;padding:20px 14px}
+        .cd-home,.cd-switch{display:flex;align-items:center;gap:10px;color:var(--dim);font-size:13px;font-weight:650;}
+        .cd-home{padding-left:6px;}
+        .cd-home:hover,.cd-link:hover,.cd-switch:hover{color:var(--accent)}
+        .cd-home img{width:34px;height:34px;border-radius:9px}
+        .cd-switch{display:none;}
+        .cd-rail-heading{display:flex;align-items:center;gap:10px;font-size:20px;font-weight:800;padding:28px 6px 14px;}
+        .cd-rail-heading small{font-weight:700;font-size:12px;color:var(--dim)}
+        .cd-search{display:flex;gap:8px;align-items:center;color:var(--dim);background:#1a1d2c;border-radius:10px;border:1px solid #32354b;margin-bottom:14px;padding:9px 10px;}
+        .cd-search input{background:transparent;width:100%;min-width:0;outline:0;font-size:16px;color:#eeeef8;}
+        .cd-search input::placeholder{font-size:14px;color:var(--dim)}
+        .cd-search:focus-within{border-color:var(--accent)}
+        .cd-people nav a{display:flex;align-items:center;gap:10px;padding:12px 10px;border-radius:12px;margin-bottom:4px;border:1px solid transparent;}
+        .cd-people nav a:hover{background:#1a1d2c;}
+        .cd-people nav a[aria-current]{background:#103133;border-color:#205655;}
+        .cd-people nav a>span:nth-child(2){flex:1;min-width:0}
+        .cd-people strong{display:block;overflow-wrap:anywhere;font-size:14px;}
+        .cd-people small,.cd-people p{color:var(--dim);font-size:12px;}
+        .cd-people a[aria-current] small{color:var(--accent)}
+        .cd-avatar{display:grid;place-items:center;width:36px;height:36px;flex-shrink:0;border-radius:50%;overflow:hidden;background:#25283e;color:#c8cbe7;font-weight:800;font-size:13px}
+        .cd-avatar img{width:100%;height:100%;object-fit:cover}
+        .cd-identity .cd-avatar,.cd-people a[aria-current] .cd-avatar{color:#76eada;background:#1b474b;}
+        .cd-identity .cd-avatar{height:60px;width:60px;font-size:21px;box-shadow:0 0 0 3px #122729;}
+        .cd-body{min-width:0;flex:1;padding:0 clamp(20px,2.3vw,46px) 48px;max-width:1600px;margin:0 auto}
+        .cd-top,.cd-identity,.cd-name,.cd-tools,.cd-actions,.cd-btn,.cd-link,.cd-heading,.cd-row,.cd-sub{display:flex;align-items:center;gap:10px;}
+        .cd-top{padding:26px 0 14px;justify-content:space-between;flex-wrap:wrap;row-gap:18px;}
+        .cd-identity{gap:18px;flex:1 1 350px;min-width:0;}
+        .cd-name,.cd-sub,.cd-actions{flex-wrap:wrap;}
+        .cd-name h1{font-size:clamp(22px,2vw,30px);font-weight:850;letter-spacing:-.035em;line-height:1.2;overflow-wrap:anywhere}
+        .cd-badge{display:inline-flex;align-items:center;border-radius:20px;padding:3px 9px;font-size:12px;background:#202334;color:var(--dim);font-weight:700;}
+        .cd-badge.live{background:#0c302b;color:#5ae2ba;}
+        .cd-sub{font-size:13px;color:var(--dim);margin-top:6px;gap:4px 10px;}
+        .cd-sub span+span:before{content:"·";margin-right:10px;color:#686d8c}
+        .cd-tools{position:relative;}
+        .cd-btn{border-radius:10px;justify-content:center;border:1px solid #373a50;color:#e9ebfb;font-size:13px;font-weight:700;padding:8px 15px;background:#171a29;gap:7px;}
+        .cd-btn:hover{background:#25293e}
+        .cd-btn.primary{background:#25d3bd;color:#061c20;border-color:transparent}
+        .cd-btn.primary:hover{background:#61ead6}
+        .cd-btn.danger{color:#ffa1ad}
+        .cd-menu{position:absolute;top:calc(100% + 8px);right:0;width:min(252px,90vw);max-height:62dvh;overflow:auto;border-radius:14px;background:#181b2b;border:1px solid #393d54;padding:6px;box-shadow:0 12px 40px #0008;z-index:81;}
+        .cd-menu button,.cd-menu a{display:block;width:100%;text-align:left;padding:11px;border-radius:8px;font-size:14px;font-weight:600;}
+        .cd-menu button:hover,.cd-menu a:hover{background:#242e40;color:var(--accent)}
+        .cd-mobile-tabs{display:none;}
+        .cd-follow .cd-detail{background:#392e22;color:#ffc06b;line-height:22px;border-radius:14px;padding:0 8px;font-weight:800;}
+        .cd-heading+.cd-row{padding-top:0;}
+        .cd-tabs{display:flex;overflow-x:auto;gap:clamp(14px,1.8vw,32px);border-bottom:1px solid #303348;scrollbar-width:thin;}
+        .cd-tabs button{white-space:nowrap;font-weight:650;font-size:14px;color:var(--dim);padding:11px 1px 14px;border-bottom:3px solid transparent;}
+        .cd-tabs button:hover{color:white}
+        .cd-tabs button[aria-current]{color:var(--accent);border-color:var(--accent)}
+        .tab-content{padding:22px 0 0;min-width:0;}
+        .cd-overview{display:grid;grid-template-columns:minmax(0,2.15fr) minmax(280px,1fr);align-items:start;gap:18px;}
+        .cd-stack{display:grid;gap:16px;min-width:0;grid-template-columns:minmax(0,1fr);}
+        .cd-card{padding:20px 22px;background:var(--sheet);border:1px solid var(--line);border-radius:16px;min-width:0;overflow-wrap:anywhere;}
+        .cd-side .cd-card{padding:18px;}
+        .cd-heading{margin-bottom:17px;gap:10px;flex-wrap:wrap;}
+        .cd-mark{display:inline-grid;place-items:center;border-radius:10px;width:33px;height:33px;}
+        .cd-heading h2{font-size:16px;font-weight:800;letter-spacing:-.02em}
+        .cd-detail,.cd-caption{font-size:12px;color:var(--dim);font-weight:500;}
+        .cd-link{color:#c5c9df;margin-left:auto;min-height:32px;font-size:13px;gap:4px;font-weight:650;}
+        .cd-card p{color:var(--dim);line-height:1.6;font-size:14px;white-space:pre-line;}
+        .cd-card p strong{color:#eef0fa;font-weight:700}
+        .cd-row{justify-content:space-between;font-size:14px;padding:11px 0;}
+        .cd-row:first-of-type{padding-top:0}
+        .cd-row:last-child{padding-bottom:0}
+        .cd-row+.cd-row{border-top:1px solid var(--line);}
+        .cd-row .cd-link{flex-shrink:0;color:var(--accent);}
+        .cd-row .cd-link:hover{text-decoration:underline}
+        .cd-key{display:grid;grid-template-columns:78px minmax(0,1fr);gap:8px;align-items:baseline;margin-top:10px;font-size:13px;}
+        .cd-key span{color:var(--dim)}
+        .cd-key button{text-align:left;min-height:24px;font-weight:700;}
+        .cd-key button:hover{color:var(--accent)}
+        .cd-metrics{display:flex;row-gap:14px;}
+        .cd-metrics>div{min-width:0;flex:1;padding:0 6px 0 clamp(10px,1.5vw,26px);border-left:1px solid var(--line);}
+        .cd-metrics>div:first-child{padding-left:0;border-left:0;}
+        .cd-metrics span,.cd-metrics small{display:block;color:var(--dim);font-size:13px;}
+        .cd-metrics strong{display:block;font-size:23px;font-weight:800;letter-spacing:-.03em;margin:3px 0 0;line-height:1.3;font-variant-numeric:tabular-nums;}
+        .cd-metrics strong em{font-style:normal;color:var(--dim);font-size:14px;font-weight:600;letter-spacing:0;}
+        .cd-metrics small{font-size:12px;margin-top:3px;}
+        .cd-week{margin:19px 0 16px;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px;padding-bottom:17px;border-bottom:1px solid var(--line);}
+        .cd-day{display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:9px 4px;min-width:0;border-radius:10px;border:1px solid transparent;background:#171a29;min-height:104px;text-align:left;}
+        .cd-day[aria-current],.cd-day:hover{background:#162931;border-color:#23645f;}
+        .cd-day:hover{border-color:var(--accent)}
+        .cd-date{font-size:12px;font-weight:700;color:#bdc1da;padding:0 3px;}
+        .cd-day[aria-current] .cd-date{color:var(--accent)}
+        .cd-session{font-size:12px;line-height:1.35;display:block;border-radius:7px;background:#292d44;color:#e1e5fc;padding:7px 6px;font-weight:650;}
+        .cd-session.done{background:#113934;color:#75e3c9}
+        .cd-session.late{background:#3c2b24;color:#ffbd74}
+        .cd-session small{display:block;font-size:10px;letter-spacing:.01em;margin-bottom:3px;font-weight:600;opacity:.88}
+        .cd-rest{font-size:12px;color:#9296b0;padding:6px 3px;}
+        .cd-note{line-height:1.6;border-left:2px solid #3e4867;padding-left:12px;margin-top:12px;}
+        .cd-clamp{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;}
+        .cd-field{width:100%;padding:11px 12px;border:1px solid #353951;background:#0c0f19;border-radius:10px;color-scheme:dark;font-size:16px;line-height:1.5;margin:6px 0 12px;resize:vertical;}
+        .cd-editor{max-width:900px;margin:0 auto}
+        .cd-editor label{font-weight:650}
+        .cd-editor .dirty{border-color:#f5a623;}
+        .cd-alert{padding:12px 16px;border-radius:10px;margin-bottom:16px;color:#ffd29a;background:#36271e;font-size:14px;}
+        .cd-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+        .cd-summary-chart{height:82px;min-width:0;margin-top:16px;}
+        .cd-summary-chart svg{width:100%;height:100%;overflow:visible;}
+        @media(max-width:1320px){
+          .cd-card,.cd-side .cd-card{padding:16px;}
+          .cd-overview{gap:14px;}
+          .cd-week{gap:3px;}
+          .cd-day{padding:8px 2px;}
+          .cd-session{font-size:11px;padding:6px 4px;}
+          .cd-split{grid-template-columns:minmax(0,1fr)}
         }
-        @media(max-width:500px){
-          .tab-item span:first-child{display:none;}
-          /* On a real phone the hero stats are noisy under the name --
-             let them stack to their own row so nothing clips. */
-          .client-hero-stats{width:100%;justify-content:space-between;}
+        @media(max-width:1199px){
+          .client-detail-root{display:block;}
+          .cd-rail{height:auto;width:100%;display:flex;align-items:center;justify-content:space-between;position:relative;border:0;border-bottom:1px solid var(--line);padding:5px 20px;overflow:visible;}
+          .cd-switch{display:flex;}
+          .cd-people{display:none;}
+          .cd-people.is-open{display:block;position:absolute;right:12px;top:100%;width:min(340px,92vw);padding:0 16px 16px;background:#121420;z-index:90;border:1px solid #373a50;border-radius:14px;max-height:72dvh;overflow:auto;box-shadow:0 18px 50px #000a;}
+          .cd-rail-heading{padding-top:16px;}
+        }
+        @media(max-width:940px){
+          .cd-overview{display:flex;flex-direction:column;gap:14px;}
+          .cd-overview>.cd-stack{display:contents;}
+          .cd-overview>div>*{width:100%;order:4;}
+          .cd-overview .cd-follow{order:1;}
+          .cd-overview .cd-training{order:2;}
+          .cd-overview .cd-split{order:3;}
+          .cd-split{grid-template-columns:repeat(2,minmax(0,1fr));}
+          .cd-top{padding-top:18px;}
+        }
+        @media(max-width:680px){
+          .cd-body{padding:0 12px 32px;}
+          .cd-rail{padding:4px 12px;}
+          .cd-home{padding:0;}
+          .cd-home img{width:28px;height:28px;}
+          .cd-identity{gap:12px;}
+          .cd-identity .cd-avatar{width:46px;height:46px;font-size:16px;}
+          .cd-top{row-gap:14px;padding-bottom:6px;}
+          .cd-tools{width:100%;gap:8px;}
+          .cd-tools button.cd-btn{flex:1;padding:8px;}
+          .cd-tools button.cd-more{flex:0 0 46px;}
+          .cd-tabs{display:none;}
+          .cd-mobile-tabs{display:block;width:100%;border:1px solid #34384e;border-radius:10px;background:#151928;padding:10px 12px;color:#dcf7f4;font-weight:700;font-size:16px;color-scheme:dark;margin-top:8px;}
+          .tab-content{padding-top:14px;}
+          .cd-split{grid-template-columns:minmax(0,1fr);}
+          .cd-heading{gap:8px;margin-bottom:14px;}
+          .cd-heading h2{font-size:15px;}
+          .cd-heading:has(button) .cd-detail{order:5;flex-basis:100%;}
+          .cd-metrics>div{padding-left:9px;}
+          .cd-metrics strong{font-size:19px;}
+          .cd-metrics span,.cd-metrics small,.cd-metrics strong em{font-size:12px;}
+          .cd-week{grid-template-columns:minmax(0,1fr);gap:3px;margin:14px 0;padding-bottom:12px;}
+          .cd-day{display:grid;grid-template-columns:70px minmax(0,1fr);align-items:center;min-height:44px;padding:4px 7px;}
+          .cd-session,.cd-rest{grid-column:2;font-size:13px;padding:5px 7px;}
+          .cd-session small{display:inline;margin-right:8px;font-size:11px;}
+          .cd-card,.cd-side .cd-card{padding:14px;}
+          .cd-key{grid-template-columns:66px minmax(0,1fr);}
+          .cd-row{flex-wrap:wrap;}
+          .cd-editor select,.cd-editor textarea{font-size:16px!important;}
         }
       `}</style>
       <div className="client-detail-root" style={{ background:t.bg, minHeight:'100vh', fontFamily:"'DM Sans',sans-serif", color:t.text }}>
 
-        {/* Top bar */}
-        <div className="client-topbar" style={{ background:t.surface, borderBottom:'1px solid '+t.border, padding:'0 28px', display:'flex', alignItems:'center', height:60, gap:12 }}>
-          <button onClick={()=>router.push('/dashboard/coach')}
-            style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:13, fontWeight:600, fontFamily:"'DM Sans',sans-serif", display:'flex', alignItems:'center', gap:6 }}>
-            ← Back
-          </button>
-          <div style={{ width:1, height:28, background:t.border }} />
-          <div style={{ fontSize:14, fontWeight:700 }}>Client Profile</div>
-          <div style={{ flex:1 }} />
-          {client.flagged
-            ? <button onClick={handleUnflag} style={{ background:t.redDim, border:'1px solid '+alpha(t.red, 25), borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:t.red, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>🚩 Unflag</button>
-            : <button onClick={()=>setShowFlag(true)} style={{ background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>🚩 Flag Client</button>
-          }
-          {client.client_type !== 'offline' && (
-            <button onClick={resendInvite} disabled={resending || resendDone}
-              style={{ background:resendDone?t.greenDim:t.orangeDim, border:'1px solid '+(resendDone?t.green:t.orange)+'40', borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:resendDone?t.green:t.orange, cursor:resending||resendDone?'default':'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-              {resendDone ? '✓ Sent!' : resending ? 'Sending...' : '📨 Resend Invite'}
-            </button>
-          )}
-          {client.training_type === 'in_person' && (
-            <button onClick={async () => {
-              if (!confirm('Send this client an invite to create their app account? They will be upgraded to Hybrid.')) return
-              const { error } = await supabase.from('clients').update({ training_type: 'hybrid', client_type: 'online' }).eq('id', clientId)
-              if (error) { alert('Could not upgrade client type: ' + error.message); return }
-              setTrainingType('hybrid')
-              await resendInvite()
-            }}
-              style={{ background:t.tealDim, border:'1px solid '+alpha(t.teal, 25), borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:t.teal, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-              📱 Invite to App (→ Hybrid)
-            </button>
-          )}
-          <button onClick={()=>setShowAssignForm(true)}
-            style={{ background:t.purpleDim, border:'1px solid '+alpha(t.purple, 25), borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:t.purple, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-            📝 Send Form
-          </button>
-          {/* Monthly report -- opens a popover of the last 6 months. Each click
-              hits the /api/reports/monthly route which streams back a PDF. */}
-          <div style={{ position:'relative' }}>
-            <button onClick={()=>setShowReportMenu(v => !v)}
-              style={{ background:t.tealDim, border:'1px solid '+alpha(t.teal, 25), borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:t.teal, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-              📊 Monthly Report
-            </button>
-            {showReportMenu && (() => {
-              const now = new Date()
-              const months: Array<{ key: string; label: string; sub: string }> = []
-              for (let i = 0; i < 6; i++) {
-                const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
-                const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-                const label = d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
-                months.push({ key, label, sub: i === 0 ? 'This month (in progress)' : i === 1 ? 'Last month' : `${i} months ago` })
-              }
-              return (
-                <>
-                  {/* outside-click catcher */}
-                  <div onClick={()=>setShowReportMenu(false)}
-                    style={{ position:'fixed', inset:0, zIndex:50, background:'transparent' }} />
-                  <div style={{ position:'absolute', right:0, top:'calc(100% + 6px)', zIndex:51, background:t.surface, border:'1px solid '+t.border, borderRadius:10, minWidth:240, boxShadow:'0 8px 24px rgba(0,0,0,0.4)', overflow:'hidden' }}>
-                    {months.map((m) => (
-                      <a key={m.key}
-                        href={`/api/reports/monthly?clientId=${clientId}&month=${m.key}`}
-                        onClick={()=>setShowReportMenu(false)}
-                        style={{ display:'block', padding:'10px 14px', fontSize:13, color:t.text, textDecoration:'none', borderBottom:'1px solid '+t.border, fontFamily:"'DM Sans',sans-serif" }}>
-                        <div style={{ fontWeight:700 }}>{m.label}</div>
-                        <div style={{ fontSize:11, color:t.textMuted, marginTop:2 }}>{m.sub}</div>
-                      </a>
-                    ))}
-                  </div>
-                </>
-              )
-            })()}
-          </div>
-          <button onClick={()=>router.push('/dashboard/coach/clients/'+clientId+'/habits')}
-            style={{ background:t.tealDim, border:'1px solid '+alpha(t.teal, 25), borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:t.teal, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-            ✅ Manage Habits
-          </button>
-          <button onClick={()=>setShowArchive(true)}
-            style={{ background:t.yellowDim, border:'1px solid '+alpha(t.yellow, 25), borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:t.yellow, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-            📦 Archive
-          </button>
-          <button onClick={()=>setShowDelete(true)}
-            style={{ background:t.redDim, border:'1px solid '+alpha(t.red, 25), borderRadius:8, padding:'6px 14px', fontSize:12, fontWeight:700, color:t.red, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-            🗑 Delete
-          </button>
-        </div>
-
-
-        {/* Client hero */}
-        <div style={{ background:t.surface, borderBottom:'1px solid '+t.border, padding:'24px 28px' }}>
-          <div className="client-hero-row" style={{ maxWidth:1200, margin:'0 auto', display:'flex', alignItems:'center', gap:20 }}>
-            <div style={{ width:64, height:64, borderRadius:18, background:'linear-gradient(135deg,'+t.teal+','+t.teal+'88)', display:'flex', alignItems:'center', justifyContent:'center', fontSize:22, fontWeight:900, color:'#000', flexShrink:0 }}>
-              {initials}
-            </div>
-            <div style={{ flex:1 }}>
-              <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:4 }}>
-                <div style={{ fontSize:22, fontWeight:900 }}>{client.profile?.full_name || client.display_name || 'Unnamed Client'}</div>
-                {client.client_type === 'offline' && <div style={{ fontSize:12, color:'#8b5cf6', fontWeight:700, marginTop:2 }}>In-Person{client.contact_email ? ' · '+client.contact_email : ''}{client.contact_phone ? ' · '+client.contact_phone : ''}</div>}
-                {client.flagged && <div style={{ background:t.redDim, border:'1px solid '+alpha(t.red, 25), borderRadius:7, padding:'2px 10px', fontSize:11, fontWeight:700, color:t.red }}>🚩 Flagged</div>}
-              </div>
-              <div style={{ fontSize:13, color:t.textMuted }}>{client.profile?.email} · Client since {new Date(client.start_date).toLocaleDateString([], { month:'long', day:'numeric', year:'numeric' })}</div>
-              {client.flag_note && <div style={{ fontSize:12, color:t.red, marginTop:4, fontStyle:'italic' }}>Note: {client.flag_note}</div>}
-              {/* Last active signal -- aggregates every meaningful client signal,
-                  not just last_checkin_at (which only ticks on weekly form check-ins).
-                  A client who logs Morning Pulse, completes a workout, or logs habits
-                  today should read "Today", not "3 days ago". */}
-              {(() => {
-                const candidates: Array<number> = []
-                const pushIso = (iso: string | null | undefined) => {
-                  if (!iso) return
-                  const t = new Date(iso).getTime()
-                  if (Number.isFinite(t)) candidates.push(t)
-                }
-                const pushDate = (dateOnly: string | null | undefined) => {
-                  // YYYY-MM-DD -> end of that day local, so "today" reads as today
-                  if (!dateOnly) return
-                  const d = new Date(dateOnly + 'T23:59:59')
-                  if (Number.isFinite(d.getTime())) candidates.push(d.getTime())
-                }
-                pushIso(client.last_checkin_at)
-                // Latest completed workout (workouts is sorted by scheduled_date,
-                // so we have to scan for the max completed_at).
-                let maxWorkout = 0
-                for (const w of workouts as Array<{ status?: string; completed_at?: string | null }>) {
-                  if (w.status === 'completed' && w.completed_at) {
-                    const t = new Date(w.completed_at).getTime()
-                    if (t > maxWorkout) maxWorkout = t
-                  }
-                }
-                if (maxWorkout > 0) candidates.push(maxWorkout)
-                pushDate(dailyPulse[0]?.checkin_date)
-                pushIso(latestCheckin?.completed_at)
-                if (candidates.length === 0) return <div style={{ fontSize:12, color:t.red, marginTop:4, fontWeight:600 }}>⚠️ No activity on record</div>
-                const last = Math.max(...candidates)
-                const days = Math.floor((Date.now() - last) / 86400000)
-                const safeDays = Math.max(0, days) // future-dated rows shouldn't read negative
-                const color = safeDays >= 7 ? t.red : safeDays >= 4 ? t.orange : t.green
-                const label = safeDays === 0 ? 'Today' : safeDays === 1 ? 'Yesterday' : `${safeDays} days ago`
-                return <div style={{ fontSize:12, color, marginTop:4, fontWeight:600 }}>Last active: {label}</div>
-              })()}
-            </div>
-            {/* Quick stats */}
-            <div className="client-hero-stats" style={{ display:'flex', gap:12 }}>
-              {[
-                { label:'Check-ins',    val:checkinAssignments.filter((a:any)=>a.status==='completed').length, color:t.teal   },
-                { label:'Workouts',     val:workouts.length,  color:t.orange },
-                { label:'Current Weight', val: latestMetric?.weight ? latestMetric.weight+'lbs' : '—', color:t.purple },
-              ].map(s => (
-                <div key={s.label} style={{ background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:12, padding:'12px 16px', textAlign:'center', minWidth:90 }}>
-                  <div style={{ fontSize:18, fontWeight:900, color:s.color, marginBottom:2 }}>{s.val}</div>
-                  <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.06em' }}>{s.label}</div>
+        {coachId && <ClientRoster coachId={coachId} client={client}/>}
+        <div className="cd-body">
+          <header className="cd-top">
+            <div className="cd-identity">
+              <Avatar person={client}/>
+              <div style={{minWidth:0}}>
+                <div className="cd-name">
+                  <h1>{name}</h1>
+                  <span className={'cd-badge'+(status === 'Active'?' live':'')}>{status}</span>
+                  {client.flagged && <span className="cd-badge" style={{color:t.orange}}>⚑ Flagged</span>}
                 </div>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Tabs */}
-        <div style={{ background:t.surface, borderBottom:'1px solid '+t.border }}>
-          <div className="tab-bar" style={{ maxWidth:1200, margin:'0 auto', display:'flex', padding:'0 28px', overflowX:'auto', WebkitOverflowScrolling:'touch' }}>
-            {TABS.filter(tab => !(tab.inPersonOnly && client?.training_type === 'in_person')).map(tab => (
-              <div key={tab.id} onClick={()=>setActiveTab(tab.id)}
-                className="tab-item" style={{ display:'flex', alignItems:'center', gap:6, padding:'14px 18px', cursor:'pointer', borderBottom:'2px solid '+(activeTab===tab.id ? t.teal : 'transparent'), fontSize:13, fontWeight:activeTab===tab.id ? 700 : 500, color:activeTab===tab.id ? t.teal : t.textDim, transition:'all 0.15s ease', whiteSpace:'nowrap', flexShrink:0 }}>
-                <span>{tab.icon}</span>{tab.label}
+                <div className="cd-sub"><span>{trainingLabel(client.training_type)}</span><span>{activityText}</span></div>
               </div>
-            ))}
-          </div>
-        </div>
+            </div>
+            <div className="cd-tools">
+              {online && <button className="cd-btn primary" onClick={()=>openTab('messages')}><Mark name="message"/>Message</button>}
+              <button className={'cd-btn'+(online?'':' primary')} onClick={()=>setShowAssignForm(true)}><Mark name="check"/>Send form</button>
+              <button className="cd-btn cd-more" aria-label="More client actions" aria-expanded={showActions} onClick={()=>{setShowReportMenu(false);setShowActions(!showActions)}}>•••</button>
+              {showActions && <>
+                <div style={{position:'fixed',inset:0,zIndex:80}} onClick={()=>setShowActions(false)}/>
+                <div className="cd-menu">
+                  {showReportMenu ? <>
+                    <button onClick={()=>setShowReportMenu(false)}>← Monthly reports</button>
+                    {Array.from({length:6},(_,i)=>{
+                      const now = new Date()
+                      const month = new Date(now.getFullYear(),now.getMonth()-i,1)
+                      const key = localDateStr(month).slice(0,7)
+                      return <a key={key} href={'/api/reports/monthly?clientId='+clientId+'&month='+key} onClick={()=>setShowActions(false)}>
+                        {month.toLocaleDateString('en-US',{month:'long',year:'numeric'})}{i===0?' · To date':''}
+                      </a>
+                    })}
+                  </> : <>
+                    <button onClick={()=>router.push('/dashboard/preview/'+clientId)}>👁️ Preview as client</button>
+                    <button onClick={()=>router.push('/dashboard/coach/clients/'+clientId+'/habits')}>✅ Manage habits</button>
+                    <button onClick={()=>setShowReportMenu(true)}>📊 Monthly report</button>
+                    <button onClick={()=>{setShowActions(false);openTab('notes')}}>📝 Quick session note</button>
+                    <button onClick={()=>{setShowActions(false);client.flagged ? handleUnflag() : setShowFlag(true)}}>🚩 {client.flagged?'Unflag':'Flag client'}</button>
+                  </>}
+                </div>
+              </>}
+            </div>
+          </header>
+          <nav className="cd-tabs" aria-label="Client sections">
+            {tabs.map(tab=><button key={tab.id} aria-current={activeTab===tab.id?'page':undefined} onClick={()=>openTab(tab.id)}>
+              {tab.label}{hasDraft(tab.id) && <span aria-label="Unsaved changes" style={{color:t.orange}}> ●</span>}
+            </button>)}
+          </nav>
+          <select className="cd-mobile-tabs" aria-label="Client section" value={activeTab} onChange={e=>openTab(e.target.value)}>
+            {tabs.map(tab=><option key={tab.id} value={tab.id}>{tab.icon}  {tab.label}{hasDraft(tab.id)?' · Unsaved':''}</option>)}
+          </select>
 
+          <div className="tab-content">
+            {activeTab === 'overview' && <>
+              {(trainingError || summaryError) && <div className="cd-alert" role="alert">Some client information couldn’t load. Refresh before acting on the summary.</div>}
+              <div className="cd-overview">
+                <div className="cd-stack">
+                  <section className="cd-card cd-training">
+                    <Heading icon="training" label="Training" detail={dateLabel(training.days[0].date)+' – '+dateLabel(training.days[6].date)} action="Calendar" onClick={()=>openTab('calendar')}/>
+                    {trainingError ? <p>Training history unavailable.</p> : <>
+                      <div className="cd-metrics">
+                        {[['This week',training.week],['Last 30 days',training.past]].map(([label,rows])=>{
+                          const sessions = rows as any[]
+                          return <div key={String(label)}>
+                            <span>{String(label)}</span>
+                            <strong>{sessions.length ? <>{sessions.filter(s=>s.status==='completed').length}<em> / {sessions.length}</em></> : '—'}</strong>
+                            <small>{sessions.length?'completed':'none scheduled'}</small>
+                          </div>
+                        })}
+                        <div><span>Next 7 days</span><strong>{training.upcoming.length}</strong><small>scheduled</small></div>
+                      </div>
+                      <div className="cd-week">
+                        {training.days.map(({date,sessions})=>{
+                          const current = date === today
+                          const local = new Date(date+'T12:00:00')
+                          const label = local.toLocaleDateString('en-US',{weekday:'short'})+' '+local.getDate()
+                          return <button key={date} className="cd-day" aria-current={current?'date':undefined} onClick={()=>openTab('calendar','',date)}
+                            title={'Open calendar for '+dateLabel(date)}>
+                            <span className="cd-date">{current?'Today':label}</span>
+                            {sessions.length === 0 && <span className="cd-rest">Rest</span>}
+                            {sessions.map(w=>{
+                              const done = w.status === 'completed'
+                              const late = !done && (w.status === 'skipped' || date < today)
+                              return <span key={w.id} className={'cd-session'+(done?' done':late?' late':'')}>
+                                <small>{done?'✓ Done':w.status==='skipped'?'Skipped':late?'Unfinished':w.status==='in_progress'?'In progress':'Planned'}</small>
+                                {w.title || 'Workout'}
+                              </span>
+                            })}
+                          </button>
+                        })}
+                      </div>
+                      <div className="cd-key"><span>Up next</span><button onClick={()=>openTab('calendar','',next?.scheduled_date)}>{next ? (next.title || 'Workout')+' · '+(next.scheduled_date===today?'Today':dateLabel(next.scheduled_date)) : 'Schedule a workout →'}</button></div>
+                      {last && <div className="cd-key"><span>Last done</span><strong>{last.title || 'Workout'}{lastSessionDay && ' · '+dateLabel(lastSessionDay)}</strong></div>}
+                      <div className="cd-key"><span>Program</span><button onClick={()=>openTab('program')}>{next?.program?.name || (program?.status === 'active' && program.name) || 'Manage programs'} <span>›</span></button></div>
+                    </>}
+                  </section>
 
-        {/* Tab content */}
-        <div className="tab-content" style={{ paddingBottom:80 }}>
+                  <section className="cd-card">
+                    <Heading icon="food" color="#69baff" label="Nutrition" detail="Last 7 days" action="Open nutrition" onClick={()=>openTab('nutrition')}/>
+                    {meals.length || nutritionPlan ? <>
+                      <div className="cd-metrics">
+                        <div><span>Days logged</span><strong>{meals.length}<em> / 7</em></strong></div>
+                        {([['Calories','total_calories',nutritionPlan?.calories_target,'kcal'],['Protein','total_protein',nutritionPlan?.protein_g,'g']] as const).map(([label,key,goal,unit])=>
+                          <div key={key}>
+                            <span>{label}</span><strong>{average(key)?.toLocaleString() ?? '—'} <em>{unit}</em></strong>
+                            {goal > 0 && <small>Target {Number(goal).toLocaleString()} {unit}</small>}
+                          </div>
+                        )}
+                      </div>
+                      <div className="cd-caption" style={{marginTop:14}}>{meals.length?'Daily averages use logged days only.':'No meals logged in the last 7 days.'}</div>
+                    </> : <p>No recent food logs or active nutrition plan.</p>}
+                  </section>
 
-          {/* OVERVIEW */}
-          {activeTab === 'overview' && (
-            <div className="overview-grid" style={{ display:"grid" }}>
+                  {online && <div className="cd-split">
+                    <section className="cd-card">
+                      <Heading icon="pulse" color="#f58eb5" label="Morning Pulse" action="History" onClick={()=>openTab('progress','pulse-history')}/>
+                      {pulse ? <>
+                        <div className="cd-caption" style={{marginBottom:12}}>{formatClientActivityDate(pulse.checkin_date)}</div>
+                        <div className="cd-metrics">
+                          {[['Sleep',pulse.sleep_quality,5],['Energy',pulse.energy_score,5],['Stress',pulse.stress_score,10]].map(([label,value,max])=>
+                            <div key={label}><span>{label}</span><strong>{value ?? '—'}<em> / {max}</em></strong></div>)}
+                        </div>
+                        {pulse.body && !pulse.is_private && <p className="cd-note cd-clamp">{pulse.body}</p>}
+                      </> : <p>No Morning Pulse entries yet.</p>}
+                    </section>
+                    <section className="cd-card">
+                      <Heading icon="check" color="#b29bff" label="Latest check-in" action={latestCheckin?'Open':'Set up'} onClick={()=>viewCheckin(latestCheckin)}/>
+                      {latestCheckin ? <>
+                        <div className="cd-caption">{formatClientActivityDate(localDay(latestCheckin.completed_at || latestCheckin.assigned_at))}</div>
+                        {checkinStats.length>0 && <p style={{marginTop:10}}>{checkinStats.map(([k,v])=>k+' '+String(v)+(k==='Weight'?' lb':'')).join(' · ')}</p>}
+                        {wins != null && <p className="cd-note cd-clamp"><strong>Wins </strong>{String(wins)}</p>}
+                        {struggles != null && <p className="cd-note cd-clamp"><strong>Challenges </strong>{String(struggles)}</p>}
+                        {wins == null && struggles == null && !checkinStats.length && <p>{latestCheckin.form?.title || 'Check-in completed'}</p>}
+                      </> : <p>{checkinAssignments.length ? 'Waiting for the first response.' : 'No check-ins yet.'}</p>}
+                    </section>
+                  </div>}
+
+                  <section className="cd-card">
+                    <Heading icon="trend" label="Body metrics" detail="Latest measurements" action="Progress" onClick={()=>openTab('progress')}/>
+                    {latestMetric && Object.values(latestMetricByField).some(v=>v!=null) ? <>
+                      <div className="cd-metrics" style={{flexWrap:'wrap'}}>
+                        {Object.keys(latestMetricByField).filter(key=>latestMetricByField[key] != null).map(key=>
+                          <div key={key} style={{flexBasis:'28%', marginTop:4}}>
+                            <span style={{textTransform:'capitalize'}}>{key.replace('_',' ')}</span>
+                            <strong>{latestMetricByField[key]} <em>{key==='weight'?'lb':key==='body_fat'?'%':'in'}</em></strong>
+                          </div>)}
+                      </div>
+                      {weights.length>1 && (()=>{
+                        const values = weights.map(m=>Number(m.weight))
+                        const min = Math.min(...values), max = Math.max(...values)
+                        const points = weights.map((m,i)=>{
+                          const x = (27 - Math.round((new Date(today+'T12:00').getTime()-new Date(m.logged_date+'T12:00').getTime())/86400000))*600/27
+                          const y = min===max ? 40 : 76 - (values[i]-min)/(max-min)*72
+                          return {x,y}
+                        })
+                        return <>
+                          <div className="cd-summary-chart">
+                            <svg role="img" aria-label={'Weight over 4 weeks, '+min+' to '+max+' pounds'} viewBox="0 0 600 80" preserveAspectRatio="none">
+                              <path d="M0 4H600M0 40H600M0 76H600" stroke="#2c3047" strokeDasharray="4 4"/>
+                              <polyline points={points.map(p=>p.x+','+p.y).join(' ')} stroke={t.teal} fill="none" strokeWidth="2.5" strokeLinejoin="round"/>
+                              {points.map(({x,y},i)=><circle key={i} cx={x} cy={y} r="3.5" fill="#83ebda"><title>{dateLabel(weights[i].logged_date)+' · '+values[i]+' lb'}</title></circle>)}
+                            </svg>
+                          </div>
+                          <div className="cd-row cd-caption"><span>{dateLabel(day(-27))}</span><span>Weight · {min}–{max} lb</span><span>Today</span></div>
+                        </>
+                      })()}
+                    </> : <p>No measurements logged yet.</p>}
+                  </section>
+
+                  <section className="cd-card">
+                    <Heading icon="clock" label="Recent activity" color="#a99dff"/>
+                    {!recent.length && <p>Completed workouts and activities will appear here.</p>}
+                    {recent.map(item=><div key={item.id} className="cd-row">
+                      <span aria-hidden="true">{item.icon}</span>
+                      <div style={{flex:1}}><strong>{item.title}</strong><div className="cd-caption">{item.sub}</div></div>
+                      <span className="cd-caption">{dateLabel(item.date)}</span>
+                    </div>)}
+                  </section>
 
               {/* F3: Weekly Brief banner — span full width above pulse/checkin cards.
                   Coach hits Generate, server aggregates last 7 days, LLM frames
@@ -707,7 +1095,7 @@ export default function ClientDetail() {
                   <div>
                     <div style={{ fontSize:14, fontWeight:800 }}>📋 AI Weekly Brief</div>
                     <div style={{ fontSize:11, color:t.textMuted, marginTop:2 }}>
-                      Last 7 days across check-ins, training, nutrition, habits — with prescriptions for the week ahead.
+                      Review the last 7 days of training, nutrition, habits and check-ins.
                     </div>
                   </div>
                   <button
@@ -814,15 +1202,55 @@ export default function ClientDetail() {
                 )}
               </div>
 
-              {/* F4.1: Quick session note. Coach pastes raw observations,
-                  AI structures (headline + category + tags + bullets), coach
-                  reviews + saves into the coach_notes table. */}
+                </div>
+                <div className="cd-stack cd-side">
+                  <section className="cd-card cd-follow">
+                    <Heading icon="bell" label="Follow-ups" color={actions.length?t.orange:t.teal} detail={actions.length?String(actions.length):undefined}/>
+                    {actions.length ? actions.map(a=><div className="cd-row" key={a.label}>
+                      <span>{a.text}</span><button className="cd-link" onClick={a.go}>{a.label}<Mark name="arrow" size={13}/></button>
+                    </div>) : <p>{summaryError || trainingError ? 'Some follow-ups are unavailable.' : 'You’re caught up.'}</p>}
+                  </section>
+                  <section className="cd-card">
+                    <Heading icon="goals" label="Goals" action={activeGoals.length?'All goals':'Add goal'} onClick={()=>activeGoals.length?openTab('progress','client-goals'):setShowAddGoal(true)}/>
+                    {activeGoals.length ? activeGoals.slice(0,3).map(g=><div key={g.id} style={{marginTop:14}}>
+                      <strong>{g.title}</strong>
+                      {g.target_value != null && <p>{g.current_value != null ? 'Current '+g.current_value+' '+(g.unit || '')+' · ':''}Target {g.target_value} {g.unit}</p>}
+                      {g.deadline && <div className="cd-caption">By {dateLabel(g.deadline)}</div>}
+                    </div>) : <p>No active goals.</p>}
+                  </section>
+                  <section className="cd-card">
+                    <Heading icon="notes" label="Coach notes" color="#f7b95d" action="Notes" onClick={()=>openTab('notes')}/>
+                    <p className="cd-clamp">{client.coach_notes || sessionNotes[0]?.content || 'Add reminders, preferences or training limitations.'}</p>
+                    {(notesDirty || noteRaw || noteStructured) && <div className="cd-caption" style={{color:t.orange,marginTop:10}}>Unsaved draft</div>}
+                  </section>
+                  <section className="cd-card">
+                    <Heading icon="person" label="Profile" color="#ad97ff" action="Settings" onClick={()=>openTab('settings')}/>
+                    {(client.profile?.email || client.contact_email) && <div className="cd-key"><span>Email</span><strong>{client.profile?.email || client.contact_email}</strong></div>}
+                    {client.contact_phone && <div className="cd-key"><span>Phone</span><strong>{client.contact_phone}</strong></div>}
+                    {client.start_date && <div className="cd-key"><span>Since</span><strong>{new Date(client.start_date+'T12:00').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'})}</strong></div>}
+                    <div className="cd-key"><span>Intake</span><button onClick={()=>{setIntakeOpen(true);requestAnimationFrame(()=>document.getElementById('client-intake')?.scrollIntoView())}}>{intake?.intake_completed_at?'View intake':'View profile'} ›</button></div>
+                  </section>
+                </div>
+              </div>
+            </>}
+
+            {activeTab === 'notes' && <div className="cd-stack cd-editor">
+              <section className={'cd-card'+(notesDirty?' dirty':'')}>
+                <Heading icon="notes" label="Private coach notes" detail="Only you can see these notes"/>
+                <textarea aria-label="Private coach notes" className="cd-field" rows={5} value={coachNotes} disabled={savingNotes}
+                  onChange={e=>{setCoachNotes(e.target.value);setNotesSaved(false)}} placeholder="Training limitations, preferences and reminders…"/>
+                {saveError && <div role="alert" className="cd-alert">{saveError}</div>}
+                <div className="cd-actions">
+                  <button className="cd-btn primary" disabled={!notesDirty || savingNotes} onClick={()=>saveNotes()}>{savingNotes?'Saving…':notesSaved?'✓ Saved':'Save notes'}</button>
+                  {notesDirty && <button className="cd-btn" disabled={savingNotes} onClick={()=>saveNotes(true)}>Save &amp; back</button>}
+                </div>
+              </section>
               <div style={{ gridColumn:'1 / -1', background:t.surface, border:'1px solid '+t.border, borderRadius:16, padding:'18px 22px' }}>
                 <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:12, marginBottom:12, flexWrap:'wrap' as const }}>
                   <div>
                     <div style={{ fontSize:14, fontWeight:800 }}>📝 Quick session note</div>
                     <div style={{ fontSize:11, color:t.textMuted, marginTop:2 }}>
-                      Paste raw observations after a session. AI structures into headline + category + tags. Save to keep a searchable journal.
+                      Save your observations as written or use AI to organize them before saving.
                     </div>
                   </div>
                   {noteSavedFlash && (
@@ -835,11 +1263,11 @@ export default function ClientDetail() {
                 {!noteStructured && (
                   <>
                     <textarea
-                      value={noteRaw}
+                      value={noteRaw} disabled={noteSaving || noteStructuring}
                       onChange={e => setNoteRaw(e.target.value)}
                       rows={4}
-                      placeholder="e.g. Lindsey came in tired, said she only slept 5h, squat felt heavy at 135, mood seemed flat — talked about her mom's surgery."
-                      style={{ width:'100%', background:t.surfaceUp, border:'1px solid '+t.border, borderRadius:10, padding:'10px 12px', fontSize:13, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", resize:'vertical' as const, boxSizing:'border-box' as const, lineHeight:1.5 }}/>
+                      placeholder="What went well? What would you change next session?"
+                      style={{ width:'100%', background:t.surfaceUp, border:'1px solid '+(noteRaw?t.orange:t.border), borderRadius:10, padding:'10px 12px', fontSize:16, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", resize:'vertical' as const, boxSizing:'border-box' as const, lineHeight:1.5 }}/>
                     <div style={{ display:'flex', gap:8, alignItems:'center', marginTop:10, flexWrap:'wrap' as const }}>
                       <button
                         onClick={async () => {
@@ -862,7 +1290,7 @@ export default function ClientDetail() {
                           }
                           setNoteStructuring(false)
                         }}
-                        disabled={!noteRaw.trim() || noteStructuring}
+                        disabled={!noteRaw.trim() || noteStructuring || noteSaving}
                         style={{ background: !noteRaw.trim() || noteStructuring ? t.surfaceHigh : 'linear-gradient(135deg,'+t.purple+','+alpha(t.purple, 80)+')', border:'none', borderRadius:9, padding:'8px 16px', fontSize:12, fontWeight:800, color: !noteRaw.trim() || noteStructuring ? t.textMuted : '#fff', cursor: !noteRaw.trim() || noteStructuring ? 'default' : 'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                         {noteStructuring ? 'Structuring…' : '✨ Structure'}
                       </button>
@@ -870,21 +1298,22 @@ export default function ClientDetail() {
                         onClick={async () => {
                           if (!noteRaw.trim()) return
                           setNoteSaving(true); setNoteError(null)
-                          const { error } = await supabase.from('coach_notes').insert({
+                          const { data, error } = await supabase.from('coach_notes').insert({
                             client_id: clientId, coach_id: coachId, content: noteRaw.trim(), note_type: 'general',
-                          })
+                          }).select('id, content, note_date, created_at').single()
                           setNoteSaving(false)
-                          if (error) { setNoteError('Could not save note: ' + error.message); return }
+                          if (error || !data) { setNoteError('Could not save note. ' + (error?.message || 'Try again.')); return }
+                          setSessionNotes(p=>[data,...p].slice(0,10))
                           setNoteRaw(''); setNoteSavedFlash(true); setTimeout(() => setNoteSavedFlash(false), 2200)
                         }}
-                        disabled={!noteRaw.trim() || noteSaving}
+                        disabled={!noteRaw.trim() || noteSaving || noteStructuring}
                         title="Save your note as-is, without AI structuring"
                         style={{ background: !noteRaw.trim() || noteSaving ? t.surfaceHigh : 'linear-gradient(135deg,'+t.green+','+alpha(t.green, 80)+')', border:'none', borderRadius:9, padding:'8px 16px', fontSize:12, fontWeight:800, color: !noteRaw.trim() || noteSaving ? t.textMuted : '#000', cursor: !noteRaw.trim() || noteSaving ? 'default' : 'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                         {noteSaving ? 'Saving…' : '💾 Save note'}
                       </button>
                       {noteRaw && (
                         <button
-                          onClick={() => setNoteRaw('')}
+                          disabled={noteSaving || noteStructuring} onClick={() => setNoteRaw('')}
                           style={{ background:'transparent', border:'1px solid '+t.border, borderRadius:9, padding:'8px 14px', fontSize:12, fontWeight:700, color:t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                           Clear
                         </button>
@@ -920,7 +1349,7 @@ export default function ClientDetail() {
                     <div>
                       <div style={{ fontSize:10, fontWeight:800, color:t.textMuted, textTransform:'uppercase' as const, letterSpacing:'0.06em', marginBottom:6 }}>Structured (editable)</div>
                       <textarea
-                        value={noteStructured.structured || ''}
+                        value={noteStructured.structured || ''} disabled={noteSaving}
                         onChange={e => setNoteStructured((s: any) => ({ ...s, structured: e.target.value }))}
                         rows={4}
                         style={{ width:'100%', background:t.surfaceUp, border:'1px solid '+t.border, borderRadius:9, padding:'10px 12px', fontSize:12, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", resize:'vertical' as const, boxSizing:'border-box' as const, lineHeight:1.5 }}/>
@@ -937,17 +1366,18 @@ export default function ClientDetail() {
                             ? `Tags: ${noteStructured.tags.map((x: string) => '#' + x).join(' ')}\n\n`
                             : ''
                           const content = `${noteStructured.headline}\n\n${tagsLine}${noteStructured.structured || ''}`.trim()
-                          const { error } = await supabase.from('coach_notes').insert({
+                          const { data, error } = await supabase.from('coach_notes').insert({
                             client_id: clientId,
                             coach_id: coachId,
                             content,
                             note_type: noteStructured.category || 'general',
-                          })
+                          }).select('id, content, note_date, created_at').single()
                           setNoteSaving(false)
-                          if (error) {
-                            setNoteError('Could not save note: ' + error.message)
+                          if (error || !data) {
+                            setNoteError('Could not save note. ' + (error?.message || 'Try again.'))
                             return
                           }
+                          setSessionNotes(p=>[data,...p].slice(0,10))
                           setNoteRaw(''); setNoteStructured(null); setNoteError(null)
                           setNoteSavedFlash(true)
                           setTimeout(() => setNoteSavedFlash(false), 2200)
@@ -957,12 +1387,12 @@ export default function ClientDetail() {
                         {noteSaving ? 'Saving…' : '💾 Save note'}
                       </button>
                       <button
-                        onClick={() => { setNoteStructured(null); setNoteError(null) }}
+                        disabled={noteSaving} onClick={() => { setNoteStructured(null); setNoteError(null) }}
                         style={{ background:'transparent', border:'1px solid '+t.border, borderRadius:9, padding:'8px 14px', fontSize:12, fontWeight:700, color:t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                         Edit raw
                       </button>
                       <button
-                        onClick={() => { setNoteStructured(null); setNoteRaw(''); setNoteError(null) }}
+                        disabled={noteSaving} onClick={() => { setNoteStructured(null); setNoteRaw(''); setNoteError(null) }}
                         style={{ background:'transparent', border:'1px solid '+t.border, borderRadius:9, padding:'8px 14px', fontSize:12, fontWeight:700, color:t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                         Discard
                       </button>
@@ -971,258 +1401,71 @@ export default function ClientDetail() {
                 )}
               </div>
 
-              {/* ── Morning pulse (most recent) ── */}
-              <div style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:16, padding:20 }}>
-                <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:14 }}>
-                  <div style={{ fontSize:13, fontWeight:800 }}>❤️ Morning Pulse</div>
-                  {dailyPulse[0] && <div style={{ fontSize:11, color:t.textMuted }}>{new Date(dailyPulse[0].checkin_date+'T12:00:00').toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})}</div>}
+              {sessionNotes.length>0 && <section className="cd-card">
+                <Heading icon="clock" label="Recent session notes"/>
+                {sessionNotes.map(n=><details key={n.id} style={{padding:'12px 0',borderTop:'1px solid '+t.border}}>
+                  <summary style={{cursor:'pointer'}}>{dateLabel(n.note_date || localDay(n.created_at))} · {(n.content || '').split('\n')[0].slice(0,80)}</summary>
+                  <p style={{marginTop:10}}>{n.content}</p>
+                </details>)}
+              </section>}
+            </div>}
+
+            {activeTab === 'settings' && <div className="cd-stack cd-editor">
+              <section className={'cd-card'+(settingsDirty?' dirty':'')}>
+                <Heading icon="person" label="Client settings"/>
+                <fieldset disabled={settingsSaving}>
+                  <div className="cd-split">
+                    <label>Training type
+                      <select className="cd-field" value={trainingType} onChange={e=>{setTrainingType(e.target.value);setSettingsSaved(false)}}>
+                        <option value="remote">🌐 Remote</option>
+                        <option value="hybrid">⚡ Hybrid</option>
+                        <option value="in_person">🏋️ In person</option>
+                      </select>
+                    </label>
+                    <label>Demo video gender
+                      <select className="cd-field" value={clientGender} onChange={e=>{setClientGender(e.target.value);setSettingsSaved(false)}}>
+                        <option value="">Not set (defaults to male)</option>
+                        <option value="male">♂ Male</option>
+                        <option value="female">♀ Female</option>
+                        <option value="non-binary">Non-binary</option>
+                        <option value="prefer_not_to_say">Prefer not to say</option>
+                      </select>
+                    </label>
+                  </div>
+                  <h3 style={{fontSize:16,fontWeight:800,margin:'10px 0'}}>Client permissions</h3>
+                  {([
+                    ['show_nutrition','Nutrition tab','Access to food logging'],
+                    ['show_macros','Macro targets','See macro rings and targets'],
+                    ['show_body_metrics','Body metrics','See measurements alongside weight'],
+                    ['show_progress_photos','Progress photos','Upload and view progress photos'],
+                  ] as const).map(([key,label,info])=><label key={key} className="cd-row" style={{cursor:'pointer'}}>
+                    <div>{label}<div className="cd-caption">{info}</div></div>
+                    <input type="checkbox" checked={perms[key]} onChange={e=>{setPerms({...perms,[key]:e.target.checked});setSettingsSaved(false)}} style={{width:20,height:20,accentColor:t.teal}}/>
+                  </label>)}
+                </fieldset>
+                {saveError && <div role="alert" className="cd-alert">{saveError}</div>}
+                <button style={{marginTop:18}} className="cd-btn primary" disabled={settingsSaving || !settingsDirty} onClick={saveSettings}>{settingsSaving?'Saving…':settingsSaved?'✓ Saved':'Save settings'}</button>
+              </section>
+              <section className="cd-card">
+                <Heading icon="person" label="Account actions"/>
+                <div className="cd-actions">
+                  {client.client_type !== 'offline' && <button className="cd-btn" onClick={resendInvite} disabled={resending || resendDone}>
+                    {resendDone?'✓ Sent!':resending?'Sending…':'📨 Resend invite'}
+                  </button>}
+                  {client.training_type === 'in_person' && <button className="cd-btn" disabled={resending || settingsDirty} onClick={async()=>{
+                    if (!confirm('Invite this client to the app and change their training type to Hybrid?')) return
+                    const change = {training_type:'hybrid',client_type:'online'}
+                    const {data,error}=await supabase.from('clients').update(change).eq('id',clientId).eq('coach_id',coachId).select('id').single()
+                    if (error || !data) {setSaveError('Could not upgrade client. '+(error?.message || 'Client unavailable'));return}
+                    setTrainingType('hybrid')
+                    setClient((c:any)=>({...c,...change}))
+                    await resendInvite()
+                  }}>📱 Invite to app (Hybrid)</button>}
+                  <button className="cd-btn" onClick={()=>setShowArchive(true)} disabled={client.archived}>📦 Archive</button>
+                  <button className="cd-btn danger" onClick={()=>setShowDelete(true)}>🗑 Delete client</button>
                 </div>
-                {dailyPulse[0] ? (
-                  <div>
-                    <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:8, marginBottom:10 }}>
-                      {[
-                        { label:'Sleep',  val: dailyPulse[0].sleep_quality ? dailyPulse[0].sleep_quality+'/5' : '—',  color:t.purple },
-                        { label:'Energy', val: dailyPulse[0].energy_score  ? dailyPulse[0].energy_score+'/5'  : '—',  color:t.teal   },
-                        { label:'Stress', val: dailyPulse[0].stress_score  ? dailyPulse[0].stress_score+'/10' : '—',  color:t.orange },
-                      ].map(s => (
-                        <div key={s.label} style={{ background:t.surfaceHigh, borderRadius:10, padding:'10px 12px', textAlign:'center' as const }}>
-                          <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, textTransform:'uppercase' as const, letterSpacing:'0.06em', marginBottom:4 }}>{s.label}</div>
-                          <div style={{ fontSize:16, fontWeight:800, color:s.color }}>{s.val}</div>
-                        </div>
-                      ))}
-                    </div>
-                    {dailyPulse[0].body && !dailyPulse[0].is_private && (
-                      <div style={{ background:t.tealDim, border:'1px solid '+alpha(t.teal, 19), borderRadius:10, padding:'10px 12px', fontSize:12, color:t.teal }}>
-                        💬 {dailyPulse[0].body}
-                      </div>
-                    )}
-                    {dailyPulse[0].is_private && <div style={{ fontSize:11, color:t.textMuted, fontStyle:'italic' }}>Note is private</div>}
-                  </div>
-                ) : (
-                  <div style={{ textAlign:'center', padding:'20px 0', color:t.textMuted, fontSize:13 }}>No pulse check-ins yet</div>
-                )}
-              </div>
-              <div style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:16, padding:20 }}>
-                <div style={{ fontSize:13, fontWeight:800, marginBottom:14 }}>Latest Check-in</div>
-                {latestCheckin ? (
-                  <div>
-                    <div style={{ fontSize:11, color:t.textMuted, marginBottom:12 }}>
-                      {latestCheckin.completed_at
-                        ? new Date(latestCheckin.completed_at).toLocaleDateString([], { weekday:'long', month:'long', day:'numeric' })
-                        : '—'}
-                    </div>
-                    <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8, marginBottom:12 }}>
-                      {(() => {
-                        const weight = checkinValue('weight', 'weight_lbs')
-                        const sleep = checkinValue('sleep_quality', 'sleep_hours', 'sleep')
-                        const stress = checkinValue('stress', 'stress_score', 'stress_level')
-                        const energy = checkinValue('energy_score', 'energy', 'energy_level', 'motivation')
-                        return [
-                          { label:'Weight',  val: weight !== null ? weight+'lbs' : '—', color:t.teal   },
-                          { label:'Sleep',   val: sleep  !== null ? String(sleep) : '—', color:t.purple },
-                          { label:'Stress',  val: stress !== null ? stress+'/10' : '—', color:t.red    },
-                          { label:'Energy',  val: energy !== null ? energy+'/10' : '—', color:t.orange },
-                        ].map(s => (
-                          <div key={s.label} style={{ background:t.surfaceHigh, borderRadius:10, padding:'10px 12px' }}>
-                            <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.06em', marginBottom:4 }}>{s.label}</div>
-                            <div style={{ fontSize:16, fontWeight:800, color:s.color }}>{String(s.val)}</div>
-                          </div>
-                        ))
-                      })()}
-                    </div>
-                    {(() => {
-                      const wins = checkinValue('wins')
-                      const struggles = checkinValue('struggles')
-                      return (
-                        <>
-                          {wins && <div style={{ background:t.greenDim, border:'1px solid '+alpha(t.green, 19), borderRadius:10, padding:'10px 12px', fontSize:12, color:t.green, marginBottom:8 }}><strong>Wins:</strong> {String(wins)}</div>}
-                          {struggles && <div style={{ background:t.redDim, border:'1px solid '+alpha(t.red, 19), borderRadius:10, padding:'10px 12px', fontSize:12, color:t.red }}><strong>Struggles:</strong> {String(struggles)}</div>}
-                        </>
-                      )
-                    })()}
-                  </div>
-                ) : (
-                  <div style={{ textAlign:'center', padding:'20px 0', color:t.textMuted, fontSize:13 }}>No check-ins yet</div>
-                )}
-              </div>
-
-              {/* Latest metrics */}
-              <div style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:16, padding:20 }}>
-                <div style={{ fontSize:13, fontWeight:800, marginBottom:14 }}>Latest Metrics</div>
-                {latestMetric ? (
-                  <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:8 }}>
-                    {[
-                      { label:'Weight',  val: latestMetricByField.weight    ? latestMetricByField.weight+'lbs'    : '—' },
-                      { label:'Chest',   val: latestMetricByField.chest     ? latestMetricByField.chest+'"'       : '—' },
-                      { label:'Waist',   val: latestMetricByField.waist     ? latestMetricByField.waist+'"'       : '—' },
-                      { label:'Hips',    val: latestMetricByField.hips      ? latestMetricByField.hips+'"'        : '—' },
-                      { label:'L Arm',   val: latestMetricByField.left_arm  ? latestMetricByField.left_arm+'"'    : '—' },
-                      { label:'R Arm',   val: latestMetricByField.right_arm ? latestMetricByField.right_arm+'"'   : '—' },
-                    ].map(s => (
-                      <div key={s.label} style={{ background:t.surfaceHigh, borderRadius:10, padding:'10px 12px' }}>
-                        <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.06em', marginBottom:4 }}>{s.label}</div>
-                        <div style={{ fontSize:16, fontWeight:800, color:t.orange }}>{s.val}</div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div style={{ textAlign:'center', padding:'20px 0', color:t.textMuted, fontSize:13 }}>No metrics logged yet</div>
-                )}
-              </div>
-
-              {/* Upcoming workouts */}
-              <div style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:16, padding:20 }}>
-                <div style={{ fontSize:13, fontWeight:800, marginBottom:14 }}>Upcoming Workouts</div>
-                {workouts.filter((w:any) => w.status !== 'completed').sort((a:any,b:any) => (a.scheduled_date||'').localeCompare(b.scheduled_date||'')).slice(0,5).length > 0
-                  ? workouts.filter((w:any) => w.status !== 'completed').sort((a:any,b:any) => (a.scheduled_date||'').localeCompare(b.scheduled_date||'')).slice(0,5).map((w:any, i:number, arr:any[]) => (
-                  <div key={w.id} style={{ display:'flex', alignItems:'center', gap:10, padding:'10px 0', borderBottom: i < arr.length-1 ? '1px solid '+t.border : 'none' }}>
-                    <div style={{ width:32, height:32, borderRadius:9, background: w.status==='in_progress' ? t.orangeDim : t.tealDim, border:'1px solid '+(w.status==='in_progress'?t.orange:t.teal)+'30', display:'flex', alignItems:'center', justifyContent:'center', fontSize:14, flexShrink:0 }}>
-                      {w.status==='in_progress' ? '🔄' : '📅'}
-                    </div>
-                    <div style={{ flex:1 }}>
-                      <div style={{ fontSize:13, fontWeight:600 }}>{w.title || w.name || 'Workout Session'}</div>
-                      <div style={{ fontSize:11, color:t.textMuted }}>{w.scheduled_date ? new Date(w.scheduled_date+'T12:00:00').toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'}) : '—'}</div>
-                    </div>
-                    <div style={{ fontSize:11, fontWeight:700, color: w.status==='in_progress' ? t.orange : t.textMuted, textTransform:'capitalize' as const }}>{w.status}</div>
-                  </div>
-                )) : (
-                  <div style={{ textAlign:'center' as const, padding:'20px 0', color:t.textMuted, fontSize:13 }}>No upcoming workouts</div>
-                )}
-              </div>
-
-              {/* Recent activity — completed workouts + logged activities */}
-              <div style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:16, padding:20 }}>
-                <div style={{ fontSize:13, fontWeight:800, marginBottom:14 }}>Recent Activity</div>
-                {(() => {
-                  const completedW = workouts.filter((w:any) => w.status === 'completed').slice(0, 5).map((w:any) => ({
-                    id: w.id, type:'workout', label: w.title || w.name || 'Workout', date: w.scheduled_date || w.created_at,
-                    sub: w.duration_seconds ? Math.floor(w.duration_seconds/60)+'m' : null, icon:'💪', color:t.green,
-                  }))
-                  const activityItems = activities.slice(0, 5).map((a:any) => {
-                    const config = getClientActivityConfig(a.activity_type)
-                    return { id: a.id, type:'activity', label: getClientActivityTitle(a), date: a.activity_date, sub: config.label, icon: config.icon, color:t.teal }
-                  })
-                  const merged = [...completedW, ...activityItems]
-                    .sort((a,b) => (b.date||'').localeCompare(a.date||''))
-                    .slice(0, 8)
-                  if (!merged.length) return <div style={{ textAlign:'center' as const, padding:'20px 0', color:t.textMuted, fontSize:13 }}>No activity yet</div>
-                  return (
-                    <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
-                      {merged.map((item:any) => (
-                        <div key={item.id+item.type} style={{ display:'flex', alignItems:'center', gap:10 }}>
-                          <div style={{ width:32, height:32, borderRadius:9, background:alpha(item.color, 9), border:'1px solid '+alpha(item.color, 19), display:'flex', alignItems:'center', justifyContent:'center', fontSize:14, flexShrink:0 }}>{item.icon}</div>
-                          <div style={{ flex:1 }}>
-                            <div style={{ fontSize:13, fontWeight:600 }}>{item.label}</div>
-                            <div style={{ fontSize:11, color:t.textMuted }}>{item.sub} · {item.date ? new Date(item.date+'T12:00:00').toLocaleDateString([],{month:'short',day:'numeric'}) : '—'}</div>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )
-                })()}
-              </div>
-
-              {/* Coach notes */}
-              <div style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:16, padding:20 }}>
-                <div style={{ fontSize:13, fontWeight:800, marginBottom:14 }}>Coach Notes</div>
-
-                {/* Training Type */}
-                <div style={{ marginBottom:14 }}>
-                  <div style={{ fontSize:11, fontWeight:700, color:t.textMuted, textTransform:'uppercase' as const, letterSpacing:'0.06em', marginBottom:6 }}>Training Type</div>
-                  <div style={{ display:'flex', gap:8, alignItems:'center' }}>
-                    <select value={trainingType} onChange={e => { setTrainingType(e.target.value); setTrainingTypeSaved(false) }}
-                      style={{ flex:1, background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:9, padding:'9px 12px', fontSize:13, color:t.text, fontFamily:"'DM Sans',sans-serif", colorScheme:'dark' as any, outline:'none' }}>
-                      <option value="remote">🌐 Remote</option>
-                      <option value="hybrid">⚡ Hybrid</option>
-                      <option value="in_person">🏋️ In-Person</option>
-                    </select>
-                    <button onClick={async () => {
-                      if (trainingTypeSaving) return
-                      setTrainingTypeSaving(true)
-                      const { error } = await supabase.from('clients').update({ training_type: trainingType }).eq('id', clientId)
-                      setTrainingTypeSaving(false)
-                      if (error) { alert('Could not save training type: ' + error.message); return }
-                      setTrainingTypeSaved(true)
-                      setTimeout(() => setTrainingTypeSaved(false), 2000)
-                    }}
-                      disabled={trainingTypeSaving}
-                      style={{ background: trainingTypeSaved ? t.green : t.tealDim, border:'1px solid '+(trainingTypeSaved ? t.green : t.teal)+'40', borderRadius:9, padding:'9px 16px', fontSize:12, fontWeight:700, color: trainingTypeSaved ? '#000' : t.teal, cursor:trainingTypeSaving?'not-allowed':'pointer', fontFamily:"'DM Sans',sans-serif", flexShrink:0, transition:'background .3s', opacity: trainingTypeSaving ? 0.6 : 1 }}>
-                      {trainingTypeSaving ? 'Saving...' : trainingTypeSaved ? '✓ Saved!' : 'Save'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Gender */}
-                <div style={{ marginBottom:14 }}>
-                  <div style={{ fontSize:11, fontWeight:700, color:t.textMuted, textTransform:'uppercase' as const, letterSpacing:'0.06em', marginBottom:6 }}>Demo Video Gender</div>
-                  <div style={{ display:'flex', gap:8, alignItems:'center' }}>
-                    <select value={clientGender} onChange={e => { setClientGender(e.target.value); setGenderSaved(false) }}
-                      style={{ flex:1, background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:9, padding:'9px 12px', fontSize:13, color:clientGender ? t.text : t.textMuted, fontFamily:"'DM Sans',sans-serif", colorScheme:'dark' as any, outline:'none' }}>
-                      <option value="">Not set (defaults to male)</option>
-                      <option value="male">♂ Male</option>
-                      <option value="female">♀ Female</option>
-                      <option value="non-binary">Non-binary</option>
-                      <option value="prefer_not_to_say">Prefer not to say</option>
-                    </select>
-                    <button onClick={async () => {
-                      const { error } = await supabase.from('clients').update({ gender: clientGender || null }).eq('id', clientId)
-                      if (error) { alert('Could not save gender: ' + error.message); return }
-                      setGenderSaved(true)
-                      setTimeout(() => setGenderSaved(false), 2000)
-                    }}
-                      style={{ background: genderSaved ? t.green : t.tealDim, border:'1px solid '+(genderSaved ? t.green : t.teal)+'40', borderRadius:9, padding:'9px 16px', fontSize:12, fontWeight:700, color: genderSaved ? '#000' : t.teal, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", flexShrink:0, transition:'background .3s' }}>
-                      {genderSaved ? '✓ Saved!' : 'Save'}
-                    </button>
-                  </div>
-                  <div style={{ fontSize:11, color:t.textMuted, marginTop:5 }}>Controls which demo video this client sees during workouts</div>
-                </div>
-
-                <textarea placeholder="Private notes about this client..." rows={5}
-                  value={coachNotes}
-                  onChange={e=>{ setCoachNotes(e.target.value); setNotesSaved(false) }}
-                  style={{ width:'100%', background:t.surfaceUp, border:'1px solid '+t.border, borderRadius:10, padding:'10px 13px', fontSize:13, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", resize:'none', colorScheme:'dark', boxSizing:'border-box' as any, lineHeight:1.6 }} />
-                <button onClick={async ()=>{
-                    const { error } = await supabase.from('clients').update({ coach_notes: coachNotes }).eq('id', clientId)
-                    if (error) { alert('Could not save notes: ' + error.message); return }
-                    setNotesSaved(true); setTimeout(()=>setNotesSaved(false),2000)
-                  }}
-                  style={{ marginTop:10, background:notesSaved?t.green:'linear-gradient(135deg,'+t.teal+','+t.teal+'cc)', border:'none', borderRadius:9, padding:'8px 18px', fontSize:12, fontWeight:700, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif", transition:'background .3s' }}>
-                  {notesSaved ? '✓ Saved!' : 'Save Note'}
-                </button>
-              </div>
-              {/* Client Permissions */}
-              <div style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:16, padding:20, marginTop:16 }}>
-                <div style={{ fontSize:13, fontWeight:800, marginBottom:4 }}>Client Permissions</div>
-                <div style={{ fontSize:11, color:t.textMuted, marginBottom:16 }}>Toggle what this client can see in their dashboard</div>
-                {([
-                  { key:'show_nutrition',       label:'Nutrition tab',           desc:'Access to food logging & macros' },
-                  { key:'show_macros',           label:'Macro targets',           desc:'See macro rings and targets' },
-                  { key:'show_body_metrics',     label:'Body metrics',            desc:'Measurements (weight always shown)' },
-                  { key:'show_progress_photos',  label:'Progress photos',         desc:'Upload and view progress photos' },
-                ] as const).map(({ key, label, desc }) => (
-                  <div key={key} style={{ display:'flex', alignItems:'center', justifyContent:'space-between', paddingBottom:14, marginBottom:14, borderBottom:'1px solid '+t.border }}>
-                    <div>
-                      <div style={{ fontSize:13, fontWeight:700 }}>{label}</div>
-                      <div style={{ fontSize:11, color:t.textMuted, marginTop:2 }}>{desc}</div>
-                    </div>
-                    <div onClick={async () => {
-                      const next = { ...perms, [key]: !perms[key] }
-                      setPerms(next)
-                      const { error } = await supabase.from('clients').update({ [key]: next[key] }).eq('id', clientId)
-                      if (error) {
-                        toastError('Could not save toggle: ' + error.message)
-                        setPerms(perms) // rollback
-                      }
-                    }} style={{ width:44, height:24, borderRadius:12, background: perms[key] ? t.teal : t.surfaceHigh, border:'1px solid '+(perms[key] ? t.teal : t.border), cursor:'pointer', position:'relative', transition:'background 0.2s', flexShrink:0 }}>
-                      <div style={{ position:'absolute', top:3, left: perms[key] ? 22 : 3, width:16, height:16, borderRadius:8, background: perms[key] ? '#000' : t.textMuted, transition:'left 0.2s' }}/>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-            </div>
-          )}
-
+              </section>
+            </div>}
 
           {/* ── WORKOUTS TAB ── */}
           {/* CHECK-INS TAB */}
@@ -1407,7 +1650,7 @@ export default function ClientDetail() {
                 const statusColor = a.status === 'completed' ? t.green : a.status === 'pending' ? t.orange : t.textMuted
                 const snoozed = a.snoozed_until && new Date(a.snoozed_until) > new Date()
                 return (
-                  <div key={a.id} style={{ background:t.surface, border:'1px solid '+(isExpanded?alpha(t.teal, 25):t.border), borderRadius:16, overflow:'hidden' }}>
+                  <div id={'checkin-'+a.id} key={a.id} style={{ background:t.surface, border:'1px solid '+(isExpanded?alpha(t.teal, 25):t.border), borderRadius:16, overflow:'hidden' }}>
                     {/* Header */}
                     <div onClick={() => setExpandedCheckin(isExpanded ? null : a.id)}
                       style={{ display:'flex', alignItems:'center', gap:14, padding:'16px 20px', cursor:'pointer' }}>
@@ -1582,7 +1825,7 @@ export default function ClientDetail() {
               <ScheduleTab
                 clientId={client.id}
                 coachId={coachId}
-                clientName={client.profiles?.full_name || ''}
+                clientName={name}
                 supabase={supabase}
                 t={t}
                 refreshKey={scheduleRefreshKey}
@@ -1617,7 +1860,7 @@ export default function ClientDetail() {
                             <div style={{ flex:1, minWidth:0 }}>
                               <div style={{ fontSize:13, fontWeight:700, marginBottom:2 }}>{w.title || 'Workout Session'}</div>
                               <div style={{ fontSize:11, color:t.textMuted, display:'flex', gap:10, flexWrap:'wrap' as const }}>
-                                <span>{new Date(w.scheduled_date||w.created_at).toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})}</span>
+                                <span>{new Date(w.scheduled_date ? w.scheduled_date+'T12:00' : w.created_at).toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})}</span>
                                 {w.duration_seconds && <span>⏱ {fmtDuration(w.duration_seconds)}</span>}
                                 {w.session_rpe && <span>RPE {w.session_rpe}/10</span>}
                                 {w.mood && <span>{w.mood}</span>}
@@ -2691,10 +2934,8 @@ export default function ClientDetail() {
 
 
 
-          {/* INTAKE — folded into Overview behind a disclosure (was its own
-              tab; it's one-time reference material, not a daily surface). */}
           {activeTab === 'overview' && (
-            <div style={{ marginTop:20 }}>
+            <div id="client-intake" style={{ marginTop:16 }}>
               <button onClick={()=>setIntakeOpen(o=>!o)} aria-expanded={intakeOpen}
                 style={{ width:'100%', display:'flex', alignItems:'center', justifyContent:'space-between', background:'#161624', border:'1px solid #252538', borderRadius:12, padding:'12px 16px', cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                 <span style={{ fontSize:13, fontWeight:800, color:'#8888a8' }}>
@@ -2784,27 +3025,10 @@ export default function ClientDetail() {
             </div>
           )}
 
-        {/* Sticky save & back bar */}
-        <div className="sticky-bar" style={{ position:'fixed', bottom:0, left:0, right:0, background:t.surface, borderTop:'1px solid '+t.border, padding:'12px 28px', display:'flex', alignItems:'center', justifyContent:'space-between', zIndex:50, backdropFilter:'blur(10px)', gap:10, flexWrap:'wrap' as const }}>
-          <div style={{ fontSize:12, color:t.textMuted }}>
-            Viewing {client?.profile?.full_name || client?.display_name}'s profile
-          </div>
-          <div style={{ display:'flex', gap:10 }}>
-            <button onClick={()=>router.push('/dashboard/preview/'+clientId)}
-              style={{ background:t.purpleDim, border:'1px solid '+alpha(t.purple, 25), borderRadius:9, padding:'8px 16px', fontSize:12, fontWeight:700, color:t.purple, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-              👁️ Preview as Client
-            </button>
-            <button onClick={saveAndBack}
-              style={{ background:'linear-gradient(135deg,'+t.teal+','+t.teal+'cc)', border:'none', borderRadius:9, padding:'8px 20px', fontSize:12, fontWeight:800, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-              ← Save & Back
-            </button>
-          </div>
-        </div>
-
 
           {/* PROGRESS TAB — section 2: goals (was the Goals tab) */}
           {activeTab === 'progress' && (
-            <div className="tab-content">
+            <div id="client-goals" className="tab-content">
               {/* Header */}
               <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:20, gap:8, flexWrap:'wrap' as const }}>
                 <div>
@@ -3041,7 +3265,7 @@ export default function ClientDetail() {
             Pulse/journal are remote-client surfaces; hidden for in-person,
             matching the old tab's inPersonOnly flag. ── */}
         {activeTab === 'progress' && client?.training_type !== 'in_person' && (
-          <div>
+          <div id="pulse-history" className="tab-content">
             <div style={{ fontSize:15, fontWeight:800, marginBottom:6 }}>Daily Morning Pulse</div>
             <div style={{ fontSize:12, color:t.textMuted, marginBottom:20 }}>Sleep quality, energy, mood and journal entries logged daily. Last 30 days.</div>
             {dailyPulse.length === 0 ? (
@@ -3149,7 +3373,7 @@ export default function ClientDetail() {
 
         {/* ── PROGRESS TAB — section 4: journal (was Pulse & Journal) ── */}
         {activeTab === 'progress' && client?.training_type !== 'in_person' && (
-          <div>
+          <div className="tab-content">
             <div style={{ fontSize:15, fontWeight:800, marginBottom:6 }}>Client Journal</div>
             <div style={{ fontSize:12, color:t.textMuted, marginBottom:20 }}>Only entries the client marked "Visible to Coach" appear here. Private entries are never shown.</div>
             {journalEntries.length === 0 ? (
@@ -3178,8 +3402,7 @@ export default function ClientDetail() {
           </div>
         )}
 
-        {/* Bottom padding for sticky bar */}
-        <div style={{ height:64 }} />
+        </div>
         {showFlag && (
           <div onClick={()=>setShowFlag(false)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.85)', backdropFilter:'blur(10px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:20 }}>
             <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, width:'100%', maxWidth:440, padding:28 }}>
@@ -3200,9 +3423,9 @@ export default function ClientDetail() {
           <div onClick={()=>setShowArchive(false)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.85)', backdropFilter:'blur(10px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:20 }}>
             <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, width:'100%', maxWidth:420, padding:28 }}>
               <div style={{ fontSize:32, marginBottom:12 }}>📦</div>
-              <div style={{ fontSize:16, fontWeight:800, marginBottom:8 }}>Archive {client?.profile?.full_name}?</div>
+              <div style={{ fontSize:16, fontWeight:800, marginBottom:8 }}>Archive {name}?</div>
               <div style={{ fontSize:13, color:t.textMuted, lineHeight:1.6, marginBottom:24 }}>
-                Archiving removes them from your active client list but keeps all their data intact. You can reactivate them anytime from Supabase.
+                You can restore this client and their data from Archived on your coach dashboard.
               </div>
               <div style={{ display:'flex', gap:10 }}>
                 <button onClick={()=>setShowArchive(false)}
@@ -3223,7 +3446,7 @@ export default function ClientDetail() {
           <div onClick={()=>setShowDelete(false)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.85)', backdropFilter:'blur(10px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:20 }}>
             <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+alpha(t.red, 25), borderRadius:20, width:'100%', maxWidth:420, padding:28 }}>
               <div style={{ fontSize:32, marginBottom:12 }}>⚠️</div>
-              <div style={{ fontSize:16, fontWeight:800, marginBottom:8, color:t.red }}>Delete {client?.profile?.full_name}?</div>
+              <div style={{ fontSize:16, fontWeight:800, marginBottom:8, color:t.red }}>Delete {name}?</div>
               <div style={{ fontSize:13, color:t.textMuted, lineHeight:1.6, marginBottom:8 }}>
                 This removes the client relationship and deactivates their habits. Their auth account stays intact so they can be re-invited later.
               </div>
@@ -4726,7 +4949,7 @@ function ProgramTab({ clientId, coachId, program, workouts, supabase, router, t,
             </div>
             <div style={{ flex:1 }}>
               <div style={{ fontSize:13, fontWeight:600 }}>{w.title || w.name || 'Workout'}</div>
-              <div style={{ fontSize:11, color:t.textMuted }}>{new Date(w.scheduled_date || w.created_at).toLocaleDateString([], { weekday:'short', month:'short', day:'numeric' })}</div>
+              <div style={{ fontSize:11, color:t.textMuted }}>{new Date(w.scheduled_date ? w.scheduled_date+'T12:00' : w.created_at).toLocaleDateString([], { weekday:'short', month:'short', day:'numeric' })}</div>
             </div>
             <div style={{ fontSize:11, fontWeight:700, color: w.status==='completed' ? t.green : t.orange, textTransform:'capitalize' as const }}>{w.status}</div>
           </div>
