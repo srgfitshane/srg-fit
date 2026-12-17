@@ -4,6 +4,11 @@ import { useState, useEffect } from 'react'
 import { createClient } from '@/lib/supabase-browser'
 import { useRouter, useParams } from 'next/navigation'
 import { localDateStr } from '@/lib/date'
+import WorkoutBuilder from '@/components/coach/WorkoutBuilder'
+import {
+  copyDay, libraryColumns, loadLibrary, newLift, nextLetter, planChanges, progressLoads,
+  rowError, templateDay, templateRows, withRows, type Day, type Lift,
+} from '@/lib/workout-builder'
 
 const t = {
   bg:"#080810", surface:"#0f0f1a", surfaceUp:"#161624", surfaceHigh:"#1d1d2e", border:"#252538",
@@ -54,10 +59,6 @@ export default function ProgramBuilder() {
   const [loading,    setLoading]    = useState(true)
   const [view,       setView]       = useState<'builder'|'calendar'>('builder')
   const [activeWeek, setActiveWeek] = useState(1)
-  const [editingEx,  setEditingEx]  = useState<string|null>(null)
-  const [groupingEx, setGroupingEx] = useState<string|null>(null)
-  const [draggingEx,  setDraggingEx]  = useState<string|null>(null)
-  const [dragOverEx,  setDragOverEx]  = useState<string|null>(null)
   const [openSlotModal, setOpenSlotModal] = useState<{blockId:string}|null>(null)
   const [slotConstraint,   setSlotConstraint]   = useState('')
   const [slotRole,         setSlotRole]         = useState('main')
@@ -89,76 +90,127 @@ export default function ProgramBuilder() {
   const [exEquipment, setExEquipment] = useState('all')
   const [templates,  setTemplates]  = useState<any[]>([])
   const [tmplLoading,setTmplLoading]= useState(false)
-  const [saving,     setSaving]     = useState<string|null>(null)
+  const [saving,setSaving] = useState(false)
   const router   = useRouter()
   const params   = useParams()
   const supabase = createClient()
   const programId = params.id as string
 
-  useEffect(() => { load() }, [programId])
+  const [baseline,setBaseline] = useState<Day[]>([])
+  const [selectedDay,selectDay] = useState('')
+  const [dirty,setDirty] = useState(false)
+  const [error,setError] = useState('')
+  const [refreshRequired,setRefreshRequired]=useState(false)
+  const [draftIssue,setDraftIssue] = useState(false)
+  const draftKey = 'workout-plan:'+program?.coach_id+':'+programId
 
-  const load = async () => {
-    const { data: prog } = await supabase.from('programs').select(`*, client:clients(*, profile:profiles!clients_profile_id_fkey(full_name))`).eq('id', programId).single()
-    // note: template_id self-join not supported in this select, fetch separately if needed
-    setProgram(prog)
-    const { data: blockData } = await supabase
-      .from('workout_blocks').select(`*, block_exercises(*, exercise:exercises(name, muscles))`)
-      .eq('program_id', programId).order('week_number').order('order_index')
-    setBlocks(blockData || [])
-    const [{ data: exPage1 }, { data: exPage2 }] = await Promise.all([
-      supabase.from('exercises').select('*').order('name').range(0, 999),
-      supabase.from('exercises').select('*').order('name').range(1000, 1999),
-    ])
-    setExercises([...(exPage1 || []), ...(exPage2 || [])])
-    setLoading(false)
+  async function queryBlocks() {
+    const { data,error } = await supabase.from('workout_blocks')
+      .select('*, block_exercises(*, exercise:exercises(name, muscles, movement_pattern))')
+      .eq('program_id',programId).order('week_number').order('order_index').order('id')
+    if(error) throw error
+    return (data || []).map((d:any)=>({...d,block_exercises:[...d.block_exercises].sort((a,b)=>a.order_index-b.order_index)}))
+  }
+
+  useEffect(()=>{
+    let cancelled=false
+    setLoading(true)
+    setDirty(false)
+    setProgram(null)
+    setError('')
+    async function load() {
+      try {
+        const [result,days,library] = await Promise.all([
+          supabase.from('programs').select('*, client:clients(*, profile:profiles!clients_profile_id_fkey(full_name))').eq('id',programId).single(),
+          queryBlocks(), loadLibrary(supabase),
+        ])
+        if(cancelled)return
+        if(result.error || !result.data)throw result.error || new Error('Program unavailable.')
+        setProgram(result.data)
+        setExercises(library)
+        setBlocks(days)
+        setBaseline(days)
+        setActiveWeek(days[0]?.week_number || 1)
+        try {
+          const draft=JSON.parse(sessionStorage.getItem('workout-plan:'+result.data.coach_id+':'+programId) || 'null')
+          if(Array.isArray(draft?.original) && Array.isArray(draft?.edited)){
+            setBaseline(draft.original)
+            setBlocks(draft.edited)
+            setActiveWeek(draft.week || 1)
+            selectDay(draft.selected || '')
+            setDirty(true)
+          }
+        } catch { setDraftIssue(true) }
+      }catch(err:any){ if(!cancelled)setError(err.message || 'Could not load this program.') }
+      finally { if(!cancelled)setLoading(false) }
+    }
+    load()
+    return ()=>{cancelled=true}
+  },[programId])
+
+  useEffect(()=>{
+    if(!program || program.id!==programId || !dirty)return
+    try {
+      sessionStorage.setItem(draftKey,JSON.stringify({original:baseline,edited:blocks,week:activeWeek,selected:selectedDay}))
+      setDraftIssue(false)
+    }catch { setDraftIssue(true) }
+    const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=true}
+    window.addEventListener('beforeunload',warn)
+    return ()=>window.removeEventListener('beforeunload',warn)
+  },[program,programId,draftKey,dirty,baseline,blocks,activeWeek,selectedDay])
+
+  function edit(next:Day[]) {
+    setSavedFlash(false)
+    setBlocks(next)
+    setDirty(true)
+    setError('')
+  }
+  function clearDraft() {
+    try { sessionStorage.removeItem(draftKey) } catch {}
+    setDirty(false)
+  }
+  async function reloadDays() {
+    const latest=await queryBlocks()
+    setBaseline(latest)
+    setBlocks(latest)
+    if(!latest.some((d:Day)=>d.week_number===activeWeek))setActiveWeek(latest[0]?.week_number || 1)
+  }
+  async function discard() {
+    if(!confirm('Discard all pending changes and reload the saved program?'))return
+    setSaving(true)
+    try { await reloadDays();clearDraft();setError('') }
+    catch(err:any) {setError(err.message || 'Could not reload the program.')}
+    finally {setSaving(false)}
+  }
+  async function savePlan() {
+    if(saving || !dirty)return
+    const delta=planChanges(baseline,blocks)
+    for(const d of delta.p_after){
+      const issue=!d.name?.trim() ? 'Enter a name for the workout day.' : rowError(d)
+      if(issue){setError(issue);setActiveWeek(d.week_number);selectDay(d.id);setView('builder');return}
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const result=await supabase.rpc('save_builder_days',{p_program:programId,...delta})
+      if(result.error || result.data!==delta.p_after.length)throw result.error || new Error('The save could not be confirmed.')
+      clearDraft()
+      try {await reloadDays()} catch {setRefreshRequired(true);setError('Saved. Refresh the page to load the latest version before editing again.');return}
+      setSavedFlash(true)
+      setTimeout(()=>setSavedFlash(false),2500)
+    }catch(err:any){setError(err.message || 'Save failed. Your edits are still here.')}
+    finally {setSaving(false)}
   }
 
   const weeks = [...new Set(blocks.map(b => b.week_number))].sort((a,b)=>a-b)
   const totalWeeks = weeks.length || 1
-  const blocksForWeek = (w: number) => blocks.filter(b => b.week_number === w).sort((a,b)=>a.order_index-b.order_index)
-
-  const duplicateWeek = async (weekNum: number) => {
-    const nextWeek = totalWeeks + 1
-    const srcBlocks = blocksForWeek(weekNum)
-    for (const b of srcBlocks) {
-      const { data: nb } = await supabase.from('workout_blocks').insert({
-        program_id: programId, name: b.name, day_label: b.day_label,
-        day_of_week: b.day_of_week,
-        block_label: b.block_label, week_number: nextWeek, order_index: b.order_index,
-        group_types: b.group_types || {},
-      }).select().single()
-      if (nb) {
-        for (const ex of (b.block_exercises || [])) {
-          await supabase.from('block_exercises').insert({
-            block_id: nb.id, exercise_id: ex.exercise_id, sets: ex.sets, reps: ex.reps,
-            target_weight: ex.target_weight, rest_seconds: ex.rest_seconds, rpe: ex.rpe,
-            tut: ex.tut, superset_group: ex.superset_group, exercise_role: ex.exercise_role,
-            notes: ex.notes, order_index: ex.order_index, progression_note: ex.progression_note,
-            tracking_type: ex.tracking_type, duration_seconds: ex.duration_seconds,
-          })
-        }
-      }
-    }
-    await load(); setActiveWeek(nextWeek)
-  }
-
-  // Reorder weeks. Swap week_number between this week and its
-  // neighbor (-1 = move earlier, +1 = move later). Uses a temporary
-  // sentinel value to avoid the unique-pair conflict during the
-  // two-step swap. Lets a coach insert a deload mid-program by adding
-  // a new week and walking it backwards into position.
-  const moveWeek = async (weekNum: number, dir: -1 | 1) => {
-    const target = weekNum + dir
-    if (target < 1 || target > totalWeeks) return
-    const TEMP = 999
-    // 1. Park source week at sentinel
-    await supabase.from('workout_blocks').update({ week_number: TEMP }).eq('program_id', programId).eq('week_number', weekNum)
-    // 2. Move target into source's slot
-    await supabase.from('workout_blocks').update({ week_number: weekNum }).eq('program_id', programId).eq('week_number', target)
-    // 3. Move parked rows into target slot
-    await supabase.from('workout_blocks').update({ week_number: target }).eq('program_id', programId).eq('week_number', TEMP)
-    await load()
-    setActiveWeek(target)
+  const blocksForWeek = (w:number)=>blocks.filter(b=>b.week_number===w).sort((a,b)=>a.order_index-b.order_index)
+  const nextIndex = (week:number)=>Math.max(-1,...blocksForWeek(week).map(d=>d.order_index))+1
+  function moveWeek(week:number,dir:-1|1) {
+    const other=week+dir
+    if(!weeks.includes(other))return
+    edit(blocks.map(d=>d.week_number===week ? {...d,week_number:other} : d.week_number===other ? {...d,week_number:week} : d))
+    setActiveWeek(other)
   }
 
   // ── Bulk progression ─────────────────────────────────────────────────
@@ -170,78 +222,14 @@ export default function ProgramBuilder() {
   const [bulkRole,     setBulkRole]     = useState<'main'|'all'|'main_secondary'>('main')
   const [bulkAmount,   setBulkAmount]   = useState('5')
   const [bulkUnit,     setBulkUnit]     = useState<'lbs'|'%'>('lbs')
-  const [bulkRunning,  setBulkRunning]  = useState(false)
   const [bulkResult,   setBulkResult]   = useState<string|null>(null)
 
-  // Pull the leading number out of "135 lbs" / "70 kg" / "70%". Returns
-  // {value, suffix} or null if the field doesn't lead with a number.
-  // Plain digits ("135") parse fine and round-trip without a unit.
-  const parseLoad = (raw: string): { value: number; suffix: string } | null => {
-    const m = String(raw || '').trim().match(/^(-?\d+(?:\.\d+)?)\s*(.*)$/)
-    if (!m) return null
-    return { value: Number(m[1]), suffix: m[2] }
-  }
-
-  const applyBulkProgression = async () => {
-    setBulkRunning(true); setBulkResult(null)
-    const amount = Number(bulkAmount) || 0
-    if (amount <= 0) { setBulkRunning(false); setBulkResult('Amount must be > 0'); return }
-
-    const roleFilter = (role: string) => {
-      if (bulkRole === 'all') return true
-      if (bulkRole === 'main') return role === 'main'
-      if (bulkRole === 'main_secondary') return role === 'main' || role === 'secondary'
-      return false
-    }
-
-    let touched = 0
-    let skipped = 0
-    // Walk week 2..N. For each block, find the matching block in the
-    // previous week (by day_of_week + order_index — same identity as
-    // schedule-program uses). Pull each exercise's load from the prior
-    // week and bump.
-    const sortedWeeks = [...weeks].sort((a, b) => a - b)
-    for (let i = 1; i < sortedWeeks.length; i++) {
-      const wPrev = sortedWeeks[i - 1]
-      const wCur  = sortedWeeks[i]
-      const prevBlocks = blocksForWeek(wPrev)
-      const curBlocks  = blocksForWeek(wCur)
-      for (const cur of curBlocks) {
-        // Match by day_of_week first; fall back to order_index
-        const prev = prevBlocks.find(p =>
-          (cur.day_of_week && p.day_of_week === cur.day_of_week) ||
-          p.order_index === cur.order_index
-        )
-        if (!prev) continue
-        const prevExs = prev.block_exercises || []
-        const curExs  = cur.block_exercises || []
-        for (let j = 0; j < curExs.length; j++) {
-          const cx = curExs[j]
-          if (!roleFilter(cx.exercise_role)) continue
-          // Match by exercise_id when present, otherwise by order_index
-          const px = cx.exercise_id
-            ? prevExs.find((p: any) => p.exercise_id === cx.exercise_id)
-            : prevExs[j]
-          if (!px) continue
-          const parsed = parseLoad(px.target_weight || '')
-          if (!parsed) { skipped++; continue }
-          const next = bulkUnit === 'lbs'
-            ? parsed.value + amount * i  // cumulative lbs (week 2 = +5, week 3 = +10, ...)
-            : parsed.value * Math.pow(1 + amount / 100, i)  // cumulative %
-          // For % progression, match parseLoad's suffix (lbs/kg/etc).
-          // For lbs progression, force " lbs" if the prior had no suffix.
-          const suffix = parsed.suffix || (bulkUnit === 'lbs' ? 'lbs' : '')
-          // Drop trailing .0 to keep "135" / "140" tidy
-          const rounded = Math.round(next * 10) / 10
-          const formatted = `${rounded % 1 === 0 ? rounded.toFixed(0) : rounded.toFixed(1)}${suffix ? ' ' + suffix.trim() : ''}`
-          await supabase.from('block_exercises').update({ target_weight: formatted }).eq('id', cx.id)
-          touched++
-        }
-      }
-    }
-    await load()
-    setBulkRunning(false)
-    setBulkResult(`Applied to ${touched} exercise${touched === 1 ? '' : 's'}${skipped > 0 ? ` (skipped ${skipped} non-numeric loads)` : ''}.`)
+  function applyBulkProgression() {
+    const amount=Number(bulkAmount)
+    if(!amount || !Number.isFinite(amount)){setBulkResult('Enter a nonzero increment.');return}
+    const {next,touched}=progressLoads(blocks,amount,bulkUnit,bulkRole)
+    if(touched) edit(next)
+    setBulkResult(touched ? 'Updated '+touched+' loads in the draft. Compare weeks before saving.' : 'No matching loads changed.')
   }
 
   // ── Visual diff between two weeks ────────────────────────────────────
@@ -249,300 +237,82 @@ export default function ProgramBuilder() {
   const [diffWeekA,   setDiffWeekA]   = useState<number>(1)
   const [diffWeekB,   setDiffWeekB]   = useState<number>(1)
 
-  const deleteWeek = async (weekNum: number) => {
-    if (totalWeeks <= 1) return // can't delete the only week
-    // Delete all blocks (cascades to block_exercises via FK)
-    const blocksToDelete = blocksForWeek(weekNum)
-    for (const b of blocksToDelete) {
-      await supabase.from('workout_blocks').delete().eq('id', b.id)
-    }
-    // Re-number weeks above the deleted one to keep them contiguous
-    const higherWeeks = weeks.filter(w => w > weekNum)
-    for (const w of higherWeeks) {
-      const wBlocks = blocksForWeek(w)
-      for (const b of wBlocks) {
-        await supabase.from('workout_blocks').update({ week_number: w - 1 }).eq('id', b.id)
-      }
-    }
-    await load()
-    setActiveWeek(weekNum > 1 ? weekNum - 1 : 1)
+  function deleteWeek(week:number) {
+    if(totalWeeks<=1)return
+    edit(blocks.filter(b=>b.week_number!==week).map(d=>d.week_number>week?{...d,week_number:d.week_number-1}:d))
+    setActiveWeek(Math.max(1,week-1))
   }
-
-  // Add a new week. The "source" week is whichever the coach picks
-  // (defaults to the active week so progressive programs stay consistent —
-  // hitting +Week on week 4 of a build phase produces a copy of week 4,
-  // not a stale copy of week 1). Pass null/0 for an empty week.
-  const addWeek = async (sourceWeek: number | null = activeWeek) => {
-    const nextWeek = totalWeeks + 1
-    const srcBlocks = sourceWeek ? blocksForWeek(sourceWeek) : []
-    if (srcBlocks.length > 0) {
-      for (const b of srcBlocks) {
-        const { data: nb } = await supabase.from('workout_blocks').insert({
-          program_id: programId, name: b.name, day_label: b.day_label,
-          day_of_week: b.day_of_week,
-          block_label: b.block_label, week_number: nextWeek, order_index: b.order_index,
-          group_types: b.group_types || {},
-          description: b.description || null,  // carry phase/focus across
-        }).select().single()
-        if (nb) {
-          for (const ex of (b.block_exercises || [])) {
-            await supabase.from('block_exercises').insert({
-              block_id: nb.id, exercise_id: ex.exercise_id, sets: ex.sets, reps: ex.reps,
-              target_weight: ex.target_weight, rest_seconds: ex.rest_seconds, rpe: ex.rpe,
-              tut: ex.tut, superset_group: ex.superset_group, exercise_role: ex.exercise_role,
-              notes: ex.notes, order_index: ex.order_index, progression_note: ex.progression_note,
-              tracking_type: ex.tracking_type, duration_seconds: ex.duration_seconds,
-              is_open_slot: ex.is_open_slot, slot_constraint: ex.slot_constraint,
-              slot_filter_type: ex.slot_filter_type, slot_filter_value: ex.slot_filter_value,
-            })
-          }
-        }
-      }
-    } else {
-      for (let i = 0; i < 3; i++) {
-        await supabase.from('workout_blocks').insert({
-          program_id: programId, name: `Day ${['A','B','C'][i]}`,
-          day_label: `Day ${['A','B','C'][i]}`, week_number: nextWeek, order_index: i,
-        })
-      }
-    }
-    await load(); setActiveWeek(nextWeek)
+  function addWeek(source:number|null) {
+    const week=Math.max(0,...weeks)+1
+    const added=source ? blocksForWeek(source).map(d=>copyDay(d,week,d.order_index)) :
+      ['Day A','Day B','Day C'].map((title,i)=>templateDay({title},exercises,week,i))
+    edit([...blocks,...added])
+    setActiveWeek(week)
+    selectDay(added[0]?.id || '')
     setShowAddWeekMenu(false)
+    setView('builder')
   }
-
-  // Copy a single day from this week into one or more target weeks.
-  // Lets a coach build "Heavy Mon" once and stamp it onto weeks 1, 3, 5
-  // for undulating programs. If the target week already has a block on
-  // the same day_of_week, we still append (coach can clean up duplicates
-  // — silently overwriting is worse).
-  const copyDayToWeek = async (block: any, targetWeek: number) => {
-    const targetBlocks = blocksForWeek(targetWeek)
-    const orderIdx = targetBlocks.length
-    const { data: nb } = await supabase.from('workout_blocks').insert({
-      program_id: programId,
-      name: block.name,
-      day_label: block.day_label,
-      day_of_week: block.day_of_week,
-      block_label: block.block_label,
-      week_number: targetWeek,
-      order_index: orderIdx,
-      group_types: block.group_types || {},
-      description: block.description || null,
-    }).select().single()
-    if (nb) {
-      for (const ex of (block.block_exercises || [])) {
-        await supabase.from('block_exercises').insert({
-          block_id: nb.id, exercise_id: ex.exercise_id, sets: ex.sets, reps: ex.reps,
-          target_weight: ex.target_weight, rest_seconds: ex.rest_seconds, rpe: ex.rpe,
-          tut: ex.tut, superset_group: ex.superset_group, exercise_role: ex.exercise_role,
-          notes: ex.notes, order_index: ex.order_index, progression_note: ex.progression_note,
-          tracking_type: ex.tracking_type, duration_seconds: ex.duration_seconds,
-          is_open_slot: ex.is_open_slot, slot_constraint: ex.slot_constraint,
-          slot_filter_type: ex.slot_filter_type, slot_filter_value: ex.slot_filter_value,
-        })
-      }
-    }
-    await load()
-    setCopyDayMenu(null)
+  const duplicateWeek=(week:number)=>addWeek(week)
+  function addDayFromTemplate(week:number,template:any) {
+    const day=templateDay(template,exercises,week,nextIndex(week))
+    day.description=blocksForWeek(week)[0]?.description
+    edit([...blocks,day])
+    selectDay(day.id)
+    setShowAddDay(null)
   }
-
-  // Per-week phase label (Accumulation / Intensification / Deload / etc).
-  // Stored on workout_blocks.description for every block in the week —
-  // single source of truth, no schema migration needed. The AI import
-  // already writes this column, so existing imported programs will
-  // surface their phase automatically.
-  const updateWeekPhase = async (weekNum: number, phase: string) => {
-    const trimmed = phase.trim() || null
-    const wBlocks = blocksForWeek(weekNum)
-    for (const b of wBlocks) {
-      await supabase.from('workout_blocks').update({ description: trimmed }).eq('id', b.id)
-    }
-    setBlocks(prev => prev.map(b => b.week_number === weekNum ? { ...b, description: trimmed } : b))
+  function addDay(week:number) {
+    addDayFromTemplate(week,{title:'Day '+(blocksForWeek(week).length+1)})
   }
-
-  const duplicateDay = async (block: any) => {
-    const weekBlocks = blocksForWeek(block.week_number)
-    const labels = ['A','B','C','D','E','F','G']
-    const label = labels[weekBlocks.length] || `Day ${weekBlocks.length + 1}`
-    const { data: nb } = await supabase.from('workout_blocks').insert({
-      program_id: programId,
-      name: `${block.day_label || block.name} (copy)`,
-      day_label: `${block.day_label || label} (copy)`,
-      day_of_week: block.day_of_week,
-      block_label: block.block_label,
-      week_number: block.week_number,
-      order_index: weekBlocks.length,
-      group_types: block.group_types || {},
-    }).select().single()
-    if (nb) {
-      for (const ex of (block.block_exercises || [])) {
-        await supabase.from('block_exercises').insert({
-          block_id: nb.id, exercise_id: ex.exercise_id, sets: ex.sets, reps: ex.reps,
-          target_weight: ex.target_weight, rest_seconds: ex.rest_seconds, rpe: ex.rpe,
-          tut: ex.tut, superset_group: ex.superset_group, exercise_role: ex.exercise_role,
-          notes: ex.notes, order_index: ex.order_index, progression_note: ex.progression_note,
-          tracking_type: ex.tracking_type, duration_seconds: ex.duration_seconds,
-        })
-      }
-    }
-    await load()
-  }
-
-  const addDay = async (weekNum: number) => {
-    const existing = blocksForWeek(weekNum)
-    const labels = ['A','B','C','D','E','F','G']
-    const label = labels[existing.length] || `Day ${existing.length+1}`
-    await supabase.from('workout_blocks').insert({
-      program_id: programId, name: `Day ${label}`,
-      day_label: `Day ${label}`, week_number: weekNum, order_index: existing.length,
-    })
-    await load()
-  }
-
-  const updateBlock = async (blockId: string, field: string, value: any) => {
-    setSaving(blockId)
-    const update: any = { [field]: value }
-    if (field === 'day_label') update.name = value
-    await supabase.from('workout_blocks').update(update).eq('id', blockId)
-    setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, ...update } : b))
-    setSaving(null)
-  }
-
-  // Update the group_types JSON on the block: { "A": "superset", "B": "circuit" }
-  const updateGroupType = async (blockId: string, groupKey: string, typeValue: string) => {
-    const block = blocks.find(b => b.id === blockId)
-    const current = block?.group_types || {}
-    const updated = { ...current, [groupKey]: typeValue }
-    await supabase.from('workout_blocks').update({ group_types: updated }).eq('id', blockId)
-    setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, group_types: updated } : b))
-  }
-
-  const deleteBlock = async (blockId: string) => {
-    await supabase.from('block_exercises').delete().eq('block_id', blockId)
-    await supabase.from('workout_blocks').delete().eq('id', blockId)
-    setBlocks(prev => prev.filter(b => b.id !== blockId))
-  }
-
-  const addExercise = async (blockId: string, exerciseId: string) => {
-    const block = blocks.find(b => b.id === blockId)
-    const exCount = (block?.block_exercises || []).length
-    const { data: newEx } = await supabase.from('block_exercises').insert({
-      block_id: blockId, exercise_id: exerciseId,
-      sets: 3, reps: '8-10', target_weight: '', rest_seconds: 90,
-      rpe: '', tut: '', exercise_role: pendingRole,
-      superset_group: pendingGroup || null,
-      order_index: exCount,
-    }).select(`*, exercise:exercises(name, muscles)`).single()
-    if (newEx) setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, block_exercises: [...(b.block_exercises||[]), newEx] } : b))
-    // If the coach grouped this add into a (possibly new) group, persist that
-    // group's format on the block so it isn't silently left as a straight set.
-    if (pendingGroup && (block?.group_types || {})[pendingGroup] !== pendingGroupType) {
-      const updated = { ...(block?.group_types || {}), [pendingGroup]: pendingGroupType }
-      await supabase.from('workout_blocks').update({ group_types: updated }).eq('id', blockId)
-      setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, group_types: updated } : b))
-    }
-    setShowAddEx(null); setExSearch(''); setEditingEx(newEx?.id || null)
-  }
-
-  const swapExercise = async (blockExId: string, newExerciseId: string) => {
-    const ex = exercises.find(e => e.id === newExerciseId)
-    await supabase.from('block_exercises').update({
-      exercise_id: newExerciseId,
-    }).eq('id', blockExId)
-    setBlocks(prev => prev.map(b => ({
-      ...b,
-      block_exercises: (b.block_exercises||[]).map((e:any) =>
-        e.id === blockExId
-          ? { ...e, exercise_id: newExerciseId, exercise: { name: ex?.name || '', muscles: ex?.muscles || '' } }
-          : e
-      )
-    })))
-    setSwapExId(null); setShowAddEx(null); setExSearch('')
-  }
-
-  const addOpenSlot = async (blockId: string, constraint: string, role: string) => {
-    const block = blocks.find(b => b.id === blockId)
-    const exCount = (block?.block_exercises || []).length
-    const { data: newEx, error } = await supabase.from('block_exercises').insert({
-      block_id: blockId,
-      exercise_id: null,
-      is_open_slot: true,
-      slot_constraint: constraint.trim() || 'Your Choice',
-      slot_filter_type: slotFilterType !== 'none' ? slotFilterType : null,
-      slot_filter_value: slotFilterType !== 'none' ? slotFilterValue : null,
-      exercise_role: role,
-      sets: parseInt(slotSets) || 3,
-      reps: slotTracking === 'reps' ? slotReps : '',
-      tracking_type: slotTracking,
-      duration_seconds: slotTracking === 'time' ? parseInt(slotDuration) * 60 : null,
-      rest_seconds: 90,
-      order_index: exCount,
-    }).select('*').single()
-    // Rule 14: only close the modal if the insert actually landed.
-    // Previously this closed the modal regardless, so a failed insert
-    // (RLS, network) looked exactly like a successful one.
-    if (error || !newEx) {
-      alert('Could not add open slot: ' + (error?.message || 'unknown error'))
+  function dayAction(day:Day,action:string) {
+    if(action==='template'){saveBlockAsTemplate(day);return}
+    if(action==='delete'){
+      if(!confirm('Remove '+day.name+' from your draft?'))return
+      if(blocksForWeek(day.week_number).length===1 && totalWeeks>1){deleteWeek(day.week_number);return}
+      edit(blocks.filter(b=>b.id!==day.id))
       return
     }
-    setBlocks(prev => prev.map(b => b.id === blockId
-      ? { ...b, block_exercises: [...(b.block_exercises||[]), { ...newEx, exercise: null }] }
-      : b
-    ))
-    setOpenSlotModal(null)
-    setSlotConstraint(''); setSlotRole('main')
-    setSlotTracking('reps'); setSlotSets('3'); setSlotReps('8-10'); setSlotDuration('20')
-    setSlotFilterType('none'); setSlotFilterValue('')
-  }
-
-  const updateExercise = async (exId: string, field: string, value: any) => {
-    await supabase.from('block_exercises').update({ [field]: value }).eq('id', exId)
-    setBlocks(prev => prev.map(b => ({ ...b, block_exercises: (b.block_exercises||[]).map((e:any) => e.id === exId ? { ...e, [field]: value } : e) })))
-  }
-
-  const deleteExercise = async (blockId: string, exId: string) => {
-    await supabase.from('block_exercises').delete().eq('id', exId)
-    setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, block_exercises: (b.block_exercises||[]).filter((e:any) => e.id !== exId) } : b))
-  }
-
-  const moveExercise = async (blockId: string, exId: string, dir: -1|1) => {
-    setBlocks(prev => prev.map(b => {
-      if (b.id !== blockId) return b
-      const exes = [...(b.block_exercises||[])].sort((a:any,b:any) => a.order_index - b.order_index)
-      const idx = exes.findIndex((e:any) => e.id === exId)
-      const next = idx + dir
-      if (next < 0 || next >= exes.length) return b
-      // Swap order_index values
-      const tmp = exes[idx].order_index
-      exes[idx] = { ...exes[idx], order_index: exes[next].order_index }
-      exes[next] = { ...exes[next], order_index: tmp }
-      // Persist both
-      void supabase.from('block_exercises').update({ order_index: exes[idx].order_index }).eq('id', exes[idx].id)
-      void supabase.from('block_exercises').update({ order_index: exes[next].order_index }).eq('id', exes[next].id)
-      return { ...b, block_exercises: exes }
-    }))
-  }
-
-  // Drag-to-reorder within a day. Rewrites order_index across the whole
-  // block so the dropped exercise lands at the target's slot; group labels
-  // ride along (groups re-sort by their first member's order_index).
-  const reorderExercise = async (blockId: string, draggedId: string|null, targetId: string) => {
-    if (!draggedId || draggedId === targetId) return
-    const block = blocks.find(b => b.id === blockId)
-    if (!block) return
-    const exes = [...(block.block_exercises||[])].sort((a:any,b:any)=>a.order_index-b.order_index)
-    const from = exes.findIndex((e:any)=>e.id===draggedId)
-    const to   = exes.findIndex((e:any)=>e.id===targetId)
-    if (from<0 || to<0) return
-    const [moved] = exes.splice(from,1)
-    exes.splice(to,0,moved)
-    const reindexed = exes.map((e:any,i:number)=>({ ...e, order_index:i }))
-    setBlocks(prev => prev.map(b => b.id===blockId ? { ...b, block_exercises:reindexed } : b))
-    for (const e of reindexed) {
-      void supabase.from('block_exercises').update({ order_index: e.order_index }).eq('id', e.id)
+    const week=action==='duplicate' ? day.week_number : Number(action)
+    if(!weeks.includes(week))return
+    const copy=copyDay(day,week,nextIndex(week))
+    copy.description=blocksForWeek(week)[0]?.description
+    if(action==='duplicate'){
+      copy.day_label=copy.name=day.name+' (copy)'
+      copy.day_of_week=null
     }
+    edit([...blocks,copy])
+    selectDay(copy.id)
+    setActiveWeek(week)
   }
-  
+  function addExercise(blockId:string,exerciseId:string,created?:any) {
+    const ex=created || exercises.find(e=>e.id===exerciseId)
+    if(!ex)return
+    const row={...newLift(ex,pendingRole),superset_group:pendingGroup || null}
+    edit(blocks.map(d=>d.id!==blockId?d:withRows(d,[...d.block_exercises,row],{
+      ...d.group_types,[pendingGroup]:pendingGroupType,
+    })))
+    setShowAddEx(null)
+  }
+  function swapExercise(rowId:string,exerciseId:string,created?:any) {
+    const ex=created || exercises.find(e=>e.id===exerciseId)
+    if(!ex)return
+    edit(blocks.map(d=>d.id!==showAddEx?d:withRows(d,d.block_exercises.map((r:Lift)=>r.id!==rowId?r:{
+      ...r,exercise_id:ex.id,exercise:{name:ex.name,muscles:ex.muscles,movement_pattern:ex.movement_pattern},
+    }))))
+    setSwapExId(null)
+    setShowAddEx(null)
+  }
+  function addOpenSlot(blockId:string,constraint:string,role:string) {
+    const row={
+      id:crypto.randomUUID(),exercise_id:null,is_open_slot:true,slot_constraint:constraint.trim() || 'Your Choice',
+      slot_filter_type:slotFilterType!=='none'?slotFilterType:null,slot_filter_value:slotFilterType!=='none'?slotFilterValue:null,
+      exercise_role:role,sets:parseInt(slotSets)||3,reps:slotTracking==='reps'?slotReps:'',
+      tracking_type:slotTracking,duration_seconds:slotTracking==='time'?parseInt(slotDuration)*60:null,
+      rest_seconds:90,order_index:0,
+    }
+    edit(blocks.map(d=>d.id!==blockId?d:withRows(d,[...d.block_exercises,row])))
+    setOpenSlotModal(null)
+  }
+
   const openAddEx = async (blockId: string, role = 'main') => {
     setPendingRole(role)
     setPendingGroup('')
@@ -565,99 +335,39 @@ export default function ProgramBuilder() {
   }
 
   // Save a day/block as a reusable workout template
-  const saveBlockAsTemplate = async (block: any) => {
-    const exes = (block.block_exercises || []).sort((a:any,b:any) => a.order_index - b.order_index)
-    if (exes.length === 0) return
-    const name = block.day_label || block.name || 'Workout'
-    const { data: tmpl, error } = await supabase.from('workout_templates').insert({
-      coach_id: program?.coach_id,
-      title: name,
-      notes_coach: `Saved from program: ${program?.name || ''}`,
-    }).select().single()
-    if (error || !tmpl) { console.error('saveBlockAsTemplate error:', error?.message); return }
-    const templateExes = exes.map((ex:any, i:number) => ({
-      template_id: tmpl.id,
-      exercise_id: ex.exercise_id,
-      exercise_name: ex.exercise?.name || ex.exercise_name || '',
-      sets_prescribed: ex.sets || ex.sets_prescribed || 3,
-      reps_prescribed: ex.reps || ex.reps_prescribed || '8-12',
-      weight_prescribed: ex.target_weight || ex.weight_prescribed || '',
-      rest_seconds: ex.rest_seconds || 90,
-      notes: ex.notes || null,
-      order_index: i,
+  async function saveBlockAsTemplate(day:Day) {
+    const issue=rowError(day)
+    if(!day.block_exercises.length || issue){setError(issue || 'Add an exercise first.');return}
+    const title=prompt('Name this saved workout',day.day_label || day.name)?.trim()
+    if(!title)return
+    setSaving(true)
+    try {
+      const {error,data}=await supabase.rpc('save_builder_template',{p_id:null,
+        p_template:{title,category:'strength',difficulty:'intermediate',tags:[]},p_rows:templateRows(day)})
+      if(error || !data)throw error || new Error('Could not confirm this save.')
+      alert('Saved to your workout library.')
+    }catch(err:any){setError(err.message || 'Could not save this workout.')}
+    finally {setSaving(false)}
+  }
+  function importTemplateIntoBlock(blockId:string,template:any) {
+    const imported=templateDay(template,exercises)
+    edit(blocks.map(d=>{
+      if(d.id!==blockId)return d
+      const formats={...d.group_types}
+      const assigned=new Map<string,string>()
+      const rows=[...d.block_exercises]
+      for(const row of imported.block_exercises){
+        const key=row.superset_group
+        if(key){
+          if(!assigned.has(key))assigned.set(key,nextLetter({...d,block_exercises:rows}))
+          row.superset_group=assigned.get(key)!
+          formats[row.superset_group]=imported.group_types[key]
+        }
+        rows.push(row)
+      }
+      return withRows(d,rows,formats)
     }))
-    await supabase.from('workout_template_exercises').insert(templateExes)
-    setTemplates(prev => [{ ...tmpl, workout_template_exercises: templateExes }, ...prev])
-    alert(`"${name}" saved to Workout Library ✓`)
-  }
-
-  // Import all exercises from a workout template into an existing block
-  const importTemplateIntoBlock = async (blockId: string, template: any) => {
-    const block = blocks.find(b => b.id === blockId)
-    let orderStart = (block?.block_exercises || []).length
-    const exs = (template.workout_template_exercises || [])
-      .sort((a:any,b:any) => a.order_index - b.order_index)
-    for (const ex of exs) {
-      const { data: newEx } = await supabase.from('block_exercises').insert({
-        block_id: blockId,
-        exercise_id: ex.exercise_id,
-        sets: ex.sets_prescribed || 3,
-        reps: ex.reps_prescribed || '8-12',
-        target_weight: ex.weight_prescribed || '',
-        rest_seconds: ex.rest_seconds || 90,
-        exercise_role: pendingRole,
-        superset_group: pendingGroup || null,
-        notes: ex.notes || null,
-        order_index: orderStart++,
-      }).select(`*, exercise:exercises(name, muscles)`).single()
-      if (newEx) {
-        setBlocks(prev => prev.map(b => b.id === blockId
-          ? { ...b, block_exercises: [...(b.block_exercises||[]), newEx] }
-          : b
-        ))
-      }
-    }
-    // Persist the chosen group's format so an imported group isn't left straight.
-    if (pendingGroup && (block?.group_types || {})[pendingGroup] !== pendingGroupType) {
-      const updated = { ...(block?.group_types || {}), [pendingGroup]: pendingGroupType }
-      await supabase.from('workout_blocks').update({ group_types: updated }).eq('id', blockId)
-      setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, group_types: updated } : b))
-    }
     setShowAddEx(null)
-  }
-
-  // Add a new day pre-populated from a template
-  const addDayFromTemplate = async (weekNum: number, template: any) => {
-    const existing = blocksForWeek(weekNum)
-    const labels = ['A','B','C','D','E','F','G']
-    const label = labels[existing.length] || `Day ${existing.length+1}`
-    const { data: block } = await supabase.from('workout_blocks').insert({
-      program_id: programId,
-      name: template.title,
-      day_label: template.title,
-      week_number: weekNum,
-      order_index: existing.length,
-    }).select().single()
-    if (block) {
-      const exs = (template.workout_template_exercises || [])
-        .sort((a:any,b:any) => a.order_index - b.order_index)
-      for (let i = 0; i < exs.length; i++) {
-        const ex = exs[i]
-        await supabase.from('block_exercises').insert({
-          block_id: block.id,
-          exercise_id: ex.exercise_id,
-          sets: ex.sets_prescribed || 3,
-          reps: ex.reps_prescribed || '8-12',
-          target_weight: ex.weight_prescribed || '',
-          rest_seconds: ex.rest_seconds || 90,
-          exercise_role: i === 0 ? 'main' : i === 1 ? 'secondary' : 'accessory',
-          notes: ex.notes || null,
-          order_index: i,
-        })
-      }
-      await load()
-    }
-    setShowAddDay(null)
   }
 
   const [showAddDay, setShowAddDay]   = useState<number|null>(null)
@@ -669,10 +379,6 @@ export default function ProgramBuilder() {
   // state lives here.
   const [showAddWeekMenu, setShowAddWeekMenu] = useState(false)
 
-  // "Copy day to week..." menu attached to a specific block. null when
-  // closed, holds the block id when open.
-  const [copyDayMenu, setCopyDayMenu] = useState<string|null>(null)
-
   // ── Send to Client ────────────────────────────────────────────────────
   const [showSend, setShowSend] = useState(false)
   const [sendStartDate, setSendStartDate] = useState(() => localDateStr())
@@ -680,117 +386,27 @@ export default function ProgramBuilder() {
   const [sending, setSendingSessions] = useState(false)
   const [sendDone, setSendDone] = useState(false)
   const [sendError, setSendError] = useState('')
+  const [sentCount,setSentCount]=useState(0)
 
-  const DAY_MAP: Record<string,number> = { Mon:1,Tue:2,Wed:3,Thu:4,Fri:5,Sat:6,Sun:0 }
-
-  const sendToClient = async () => {
-    if (!program?.client_id) { setSendError('No client assigned to this program.'); return }
-    setSendingSessions(true); setSendError('')
+  const weekdays=['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
+  const preview=blocks.filter(d=>d.block_exercises.length && weekdays.includes(d.day_of_week)).map(day=>{
+    const date=new Date(sendStartDate+'T12:00:00')
+    date.setDate(date.getDate()-(date.getDay()+6)%7+7*(day.week_number-1)+weekdays.indexOf(day.day_of_week))
+    return {id:day.id,name:day.day_label||day.name,date:localDateStr(date)}
+  }).sort((a,b)=>a.date.localeCompare(b.date))
+  async function sendToClient() {
+    if(!sendStartDate || dirty || sending || !preview.length)return
+    setSendingSessions(true)
+    setSendError('')
     try {
-      const { data: { user } } = await supabase.auth.getUser()
-      const clientId = program.client_id
-      const startDate = new Date(sendStartDate + 'T12:00:00')
-
-      // Get the Monday of the start week
-      const dayOfWeek = startDate.getDay() // 0=Sun,1=Mon...
-      const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek
-      const weekStart = new Date(startDate)
-      weekStart.setDate(weekStart.getDate() + diffToMonday)
-
-      if (sendMode === 'replace') {
-        await supabase.from('workout_sessions')
-          .delete()
-          .eq('client_id', clientId)
-          .eq('program_id', program.id)
-          .eq('status', 'assigned')
-      }
-
-      const sortedBlocks = [...blocks].sort((a,b) => a.week_number - b.week_number || a.order_index - b.order_index)
-      const sessionsToInsert: any[] = []
-
-      const DAY_OFFSETS: Record<string,number> = { Mon:0, Tue:1, Wed:2, Thu:3, Fri:4, Sat:5, Sun:6 }
-
-      for (const block of sortedBlocks) {
-        if (!block.day_of_week || !(block.day_of_week in DAY_OFFSETS)) {
-          // Fall back to the same order_index in week 1 — handles legacy programs
-          // whose duplicated weeks were created before day_of_week was carried over.
-          const week1Block = sortedBlocks.find((b: any) => b.week_number === 1 && b.order_index === block.order_index)
-          if (!week1Block?.day_of_week || !(week1Block.day_of_week in DAY_OFFSETS)) continue
-          block.day_of_week = week1Block.day_of_week
-        }
-        const weekOffset = (block.week_number - 1) * 7
-        const dayOffset = DAY_OFFSETS[block.day_of_week]
-        const sessionDate = new Date(weekStart)
-        sessionDate.setDate(sessionDate.getDate() + weekOffset + dayOffset)
-        sessionsToInsert.push({
-          client_id: clientId,
-          program_id: program.id,
-          block_id: block.id,
-          coach_id: user?.id,
-          title: block.day_label || block.name,
-          scheduled_date: localDateStr(sessionDate),
-          date: localDateStr(sessionDate),
-          status: 'assigned',
-          week_number: block.week_number,
-          day_label: block.day_of_week,
-        })
-      }
-
-      if (sessionsToInsert.length === 0) {
-        setSendError('No scheduled workouts found. Place workouts on calendar days first.')
-        setSendingSessions(false); return
-      }
-
-      const { data: insertedSessions, error } = await supabase
-        .from('workout_sessions').insert(sessionsToInsert).select()
-      if (error) { setSendError(error.message); setSendingSessions(false); return }
-
-      // Populate session_exercises from each block's block_exercises
-      for (const session of (insertedSessions || [])) {
-        const block = blocks.find(b => b.id === session.block_id)
-        const exes = (block?.block_exercises || [])
-          .sort((a: any, b: any) => a.order_index - b.order_index)
-        if (exes.length === 0) continue
-        const { error: seError } = await supabase.from('session_exercises').insert(
-          exes.map((ex: any) => ({
-            session_id: session.id,
-            exercise_id: ex.exercise_id || null,
-            exercise_name: ex.is_open_slot ? '' : (ex.exercise?.name || ''),
-            sets_prescribed: ex.sets || 3,
-            reps_prescribed: ex.reps || '',
-            weight_prescribed: ex.target_weight || '',
-            rest_seconds: ex.rest_seconds || null,
-            notes_coach: ex.notes || null,
-            order_index: ex.order_index,
-            exercise_role: ex.exercise_role || 'main',
-            tracking_type: ex.tracking_type || 'reps',
-            duration_seconds: ex.duration_seconds || null,
-            is_open_slot: ex.is_open_slot || false,
-            slot_constraint: ex.slot_constraint || null,
-            slot_filter_type: ex.slot_filter_type || null,
-            slot_filter_value: ex.slot_filter_value || null,
-            // Carry workout formatting onto the assigned session. The template
-            // stores group type as a block-level JSON map keyed by group letter
-            // (block.group_types[letter]); session_exercises wants it per-row, so
-            // resolve it here. Without this every assigned exercise renders as
-            // "Straight Sets" regardless of how the coach grouped it.
-            superset_group: ex.superset_group || null,
-            group_type: ex.superset_group
-              ? (block?.group_types?.[ex.superset_group] || 'straight')
-              : 'straight',
-            rpe: ex.rpe || null,
-            tut: ex.tut || null,
-            progression_note: ex.progression_note || null,
-          }))
-        )
-        if (seError) { setSendError('Could not populate exercises for ' + (block?.day_label || block?.name || 'a session') + ': ' + seError.message); setSendingSessions(false); return }
-      }
+      const {error,data}=await supabase.rpc('schedule_builder_program',{
+        p_program:programId,p_start:sendStartDate,p_replace:sendMode==='replace',
+      })
+      if(error || !data)throw error || new Error('Could not confirm the schedule. Check the calendar before trying again.')
+      setSentCount(data)
       setSendDone(true)
-      setTimeout(() => { setShowSend(false); setSendDone(false) }, 2200)
-    } catch (e: any) {
-      setSendError(e.message)
-    }
-    setSendingSessions(false)
+    }catch(err:any){setSendError(err.message || 'Check the calendar before retrying.')}
+    finally {setSendingSessions(false)}
   }
 
   const openAddDay = async (weekNum: number) => {
@@ -818,19 +434,8 @@ export default function ProgramBuilder() {
     return matchSearch && matchMuscle && matchMovement && matchEquip
   })
 
-  const getGroups = (exes: any[]) => {
-    const groups: Record<string, any[]> = {}
-    const groupFirstIndex: Record<string, number> = {}
-    exes.sort((a,b)=>a.order_index-b.order_index).forEach((ex:any) => {
-      const g = ex.superset_group?.trim() || '__none__'
-      if (!groups[g]) { groups[g] = []; groupFirstIndex[g] = ex.order_index ?? 999 }
-      groups[g].push(ex)
-    })
-    // Sort groups by the order_index of their first exercise — preserves intended layout
-    return Object.entries(groups).sort(([a],[b]) => {
-      return (groupFirstIndex[a] ?? 999) - (groupFirstIndex[b] ?? 999)
-    })
-  }
+  if(refreshRequired)return <div role="alert" style={{padding:20}}>{error} <button onClick={()=>window.location.reload()}>Refresh</button></div>
+  if (!loading && !program) return <div role="alert" style={{padding:24}}>{error || 'Program unavailable.'}</div>
 
   if (loading) return <div style={{ background:t.bg, minHeight:'100vh', display:'flex', alignItems:'center', justifyContent:'center', fontFamily:"'DM Sans',sans-serif", color:t.teal, fontSize:14, fontWeight:700 }}>Loading program...</div>
 
@@ -841,8 +446,9 @@ export default function ProgramBuilder() {
       <div style={{ background:t.bg, minHeight:'100vh', fontFamily:"'DM Sans',sans-serif", color:t.text }}>
 
         {/* Top bar */}
-        <div style={{ background:t.surface, borderBottom:'1px solid '+t.border, padding:'0 24px', display:'flex', alignItems:'center', height:60, gap:12 }}>
-          <button onClick={()=>{ (document.activeElement as HTMLElement)?.blur(); setTimeout(()=>router.push('/dashboard/coach/programs'), 120) }} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:13, fontWeight:600, fontFamily:"'DM Sans',sans-serif" }}>← Back</button>
+        <fieldset disabled={saving} style={{minWidth:0,border:0}}>
+        <div className="wb-toolbar" style={{ background:t.surface, borderBottom:'1px solid '+t.border, display:'flex', alignItems:'center', gap:12 }}>
+          <button onClick={()=>{ if(!dirty || confirm('Leave without saving? Your edits are only available in this tab.'))router.push('/dashboard/coach/programs') }} style={{ background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:13, fontWeight:600, fontFamily:"'DM Sans',sans-serif" }}>← Back</button>
           <div style={{ width:1, height:28, background:t.border }} />
           <div>
             <div style={{ display:'flex', alignItems:'center', gap:8 }}>
@@ -932,20 +538,26 @@ export default function ProgramBuilder() {
               </>
             )}
           </div>
-          <button onClick={()=>{ (document.activeElement as HTMLElement)?.blur(); setSavedFlash(true); setTimeout(()=>setSavedFlash(false), 2000) }}
-            title="Every edit auto-saves as you go — this confirms it's committed"
+          <button onClick={savePlan} disabled={!dirty || saving}
             style={{ background: savedFlash ? t.green+'18' : t.tealDim, border:'1px solid '+(savedFlash?t.green:t.teal)+'40', borderRadius:9, padding:'7px 16px', fontSize:12, fontWeight:800, color: savedFlash?t.green:t.teal, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", transition:'all 0.2s' }}>
-            {savedFlash ? '✓ Saved!' : '✓ Save'}
+            {saving ? 'Saving…' : dirty ? '✓ Save changes' : savedFlash ? '✓ Saved!' : '✓ Saved'}
           </button>
           {program?.client_id && (
-            <button onClick={()=>{ setShowSend(true); setSendDone(false); setSendError('') }}
+            <button disabled={dirty || saving} title={dirty?"Save changes before scheduling":"Schedule workouts"} onClick={()=>{ setShowSend(true); setSendDone(false); setSendError('') }}
               style={{ background:'linear-gradient(135deg,'+t.orange+','+t.orange+'cc)', border:'none', borderRadius:9, padding:'7px 16px', fontSize:12, fontWeight:800, color:'#000', cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
               📤 Send to Client
             </button>
           )}
         </div>
 
-        {/* Week tabs */}
+        {(dirty || error) && <div className="wb-actions" role="status">
+          {error && <span role="alert">{error}</span>}
+          {dirty && <>
+            <span>{draftIssue?'Draft storage unavailable. Save before leaving.':'Unsaved changes in this tab.'} Save before scheduling.</span>
+            <button onClick={discard}>Discard changes</button>
+          </>}
+        </div>}
+        {view==='builder' && <>
         <div style={{ background:t.surface, borderBottom:'1px solid '+t.border }}>
           <div style={{ padding:'0 24px', display:'flex', alignItems:'center', gap:6, overflowX:'auto', height:48 }}>
             {weeks.map((w,i) => {
@@ -970,14 +582,9 @@ export default function ProgramBuilder() {
                   Free text so coach can write "Accumulation", "Deload", "Block 2 –
                   Intensification", whatever. Stored on every block in the week. */}
               <input
-                key={`phase-${activeWeek}-${blocksForWeek(activeWeek)[0]?.description || ''}`}
-                defaultValue={blocksForWeek(activeWeek)[0]?.description || ''}
-                placeholder="Phase / focus (e.g. Accumulation, Deload, Heavy)"
-                onBlur={e => {
-                  const next = e.target.value
-                  const cur = blocksForWeek(activeWeek)[0]?.description || ''
-                  if (next !== cur) updateWeekPhase(activeWeek, next)
-                }}
+                  value={blocksForWeek(activeWeek)[0]?.description || ''}
+                  placeholder="Phase / focus (e.g. Accumulation, Deload, Heavy)"
+                  onChange={e=>edit(blocks.map(d=>d.week_number===activeWeek ? {...d,description:e.target.value} : d))}
                 onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }}
                 style={{ flex:'1 1 200px', minWidth:160, maxWidth:320, background:t.surfaceUp, border:'1px solid '+t.border, borderRadius:8, padding:'4px 10px', fontSize:11, fontWeight:600, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif" }}
               />
@@ -1023,328 +630,42 @@ export default function ProgramBuilder() {
           )}
         </div>
 
-        {/* BUILDER VIEW */}
-        {view === 'builder' && (
-          <div style={{ maxWidth:1200, margin:'0 auto', padding:'24px' }}>
-            <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(360px,1fr))', gap:16 }}>
-
-              {blocksForWeek(activeWeek).map(block => {
-                const exes = block.block_exercises || []
-                const groupEntries = getGroups(exes)
-                const namedGroups = groupEntries.filter(([k])=>k!=='__none__')
-                const groupColorMap: Record<string,string> = {}
-                namedGroups.forEach(([k],i) => { groupColorMap[k] = GROUP_COLORS[i % GROUP_COLORS.length] })
-                const groupTypes: Record<string,string> = block.group_types || {}
-
-                return (
-                  <div key={block.id} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:18 }}>
-
-                    {/* Day header */}
-                    <div style={{ background:t.surfaceUp, padding:'12px 16px', borderBottom:'1px solid '+t.border }}>
-                      <div style={{ display:'flex', alignItems:'center', gap:8 }}>
-                        <div style={{ flex:1 }}>
-                          <input value={block.day_label || block.name}
-                            onChange={e=>setBlocks(prev=>prev.map(b=>b.id===block.id?{...b,day_label:e.target.value,name:e.target.value}:b))}
-                            onBlur={e=>updateBlock(block.id,'day_label',e.target.value)}
-                            style={{ width:'100%', background:'transparent', border:'none', borderBottom:'1px solid transparent', fontSize:15, fontWeight:800, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif" }}
-                            onFocus={e=>e.target.style.borderBottomColor=t.teal+'60'}
-                            onBlurCapture={e=>(e.target as HTMLInputElement).style.borderBottomColor='transparent'}
-                          />
-                          <div style={{ fontSize:10, color:t.textMuted, marginTop:2 }}>{exes.length} exercise{exes.length!==1?'s':''} · click to rename</div>
-                        </div>
-                        {saving===block.id && <span style={{ fontSize:10, color:t.teal }}>saving...</span>}
-                        <button onClick={()=>saveBlockAsTemplate(block)}
-                          title="Save to Workout Library"
-                          style={{ background:t.tealDim, border:'1px solid '+t.teal+'40', borderRadius:7, padding:'4px 10px', fontSize:11, color:t.teal, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                          📋 Save
-                        </button>
-                        <button onClick={()=>duplicateDay(block)}
-                          title="Duplicate this day in this week"
-                          style={{ background:t.purpleDim, border:'1px solid '+t.purple+'40', borderRadius:7, padding:'4px 10px', fontSize:11, color:t.purple, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                          ⧉ Dupe
-                        </button>
-                        {weeks.filter(w => w !== block.week_number).length > 0 && (
-                          <div style={{ position:'relative' }}>
-                            <button onClick={()=>setCopyDayMenu(copyDayMenu===block.id?null:block.id)}
-                              title="Copy this day into another week"
-                              style={{ background:t.blueDim, border:'1px solid '+t.blue+'40', borderRadius:7, padding:'4px 10px', fontSize:11, color:t.blue, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                              → Wk
-                            </button>
-                            {copyDayMenu === block.id && (
-                              <>
-                                <div onClick={()=>setCopyDayMenu(null)}
-                                  style={{ position:'fixed', inset:0, zIndex:50 }} />
-                                <div style={{ position:'absolute', top:'calc(100% + 4px)', right:0, zIndex:51, minWidth:160, background:t.surface, border:'1px solid '+t.border, borderRadius:10, boxShadow:'0 12px 28px rgba(0,0,0,0.5)', padding:6 }}>
-                                  <div style={{ fontSize:9, fontWeight:800, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.06em', padding:'6px 8px 4px' }}>
-                                    Copy to week...
-                                  </div>
-                                  {weeks.filter(w => w !== block.week_number).map(w => (
-                                    <button key={w} onClick={()=>copyDayToWeek(block, w)}
-                                      style={{ display:'block', width:'100%', textAlign:'left', background:'transparent', border:'1px solid '+t.border, borderRadius:6, padding:'6px 10px', fontSize:11, fontWeight:600, color:t.textDim, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", marginBottom:3 }}>
-                                      Week {w}
-                                    </button>
-                                  ))}
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        )}
-                        <button onClick={()=>deleteBlock(block.id)}
-                          style={{ background:t.redDim, border:'1px solid '+t.red+'30', borderRadius:7, padding:'4px 10px', fontSize:11, color:t.red, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>✕</button>
-                      </div>
-                    </div>
-
-                    {/* Exercise groups */}
-                    <div style={{ padding:'12px 16px' }}>
-                      {groupEntries.map(([groupKey, groupExes]) => {
-                        const isNamed = groupKey !== '__none__'
-                        const gc = groupColorMap[groupKey] || t.teal
-                        const gType = groupTypes[groupKey] || 'straight'
-                        const gTypeMeta = GROUP_TYPE_MAP[gType] || GROUP_TYPE_MAP['straight']
-
-                        return (
-                          <div key={groupKey} style={{ marginBottom: isNamed ? 16 : 8 }}>
-
-                            {/* Group header with label + type selector */}
-                            {isNamed && (
-                              <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:8 }}>
-                                {/* Colored group label */}
-                                <div style={{ background:gc+'18', border:'1px solid '+gc+'40', borderRadius:6, padding:'3px 10px', fontSize:11, fontWeight:900, color:gc, letterSpacing:'0.08em', flexShrink:0 }}>
-                                  {groupKey}
-                                </div>
-                                {/* Group type dropdown */}
-                                <select
-                                  value={gType}
-                                  onChange={e => updateGroupType(block.id, groupKey, e.target.value)}
-                                  style={{ background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:7, padding:'3px 8px', fontSize:11, fontWeight:700, color:t.textDim, outline:'none', fontFamily:"'DM Sans',sans-serif", cursor:'pointer', flex:1 }}>
-                                  {GROUP_TYPES.map(gt => (
-                                    <option key={gt.value} value={gt.value}>{gt.icon} {gt.label}</option>
-                                  ))}
-                                </select>
-                                <div style={{ height:1, background:gc+'20', width:16, flexShrink:0 }} />
-                              </div>
-                            )}
-
-                            {/* Exercises in group */}
-                            <div style={{ paddingLeft: isNamed ? 10 : 0, borderLeft: isNamed ? '2px solid '+gc+'30' : 'none' }}>
-                              {groupExes.map((ex:any) => {
-                                const roleMeta = ROLE_COLORS[ex.exercise_role] || t.teal
-                                return (
-                                  <div key={ex.id}
-                                    draggable={editingEx !== ex.id}
-                                    onDragStart={(e)=>{ setDraggingEx(ex.id); e.dataTransfer.effectAllowed='move' }}
-                                    onDragEnd={()=>{ setDraggingEx(null); setDragOverEx(null) }}
-                                    onDragOver={(e)=>{ if(draggingEx && draggingEx!==ex.id){ e.preventDefault(); setDragOverEx(ex.id) } }}
-                                    onDragLeave={()=>{ if(dragOverEx===ex.id) setDragOverEx(null) }}
-                                    onDrop={(e)=>{ e.preventDefault(); reorderExercise(block.id, draggingEx, ex.id); setDraggingEx(null); setDragOverEx(null) }}
-                                    style={{ marginBottom: 10, opacity: draggingEx===ex.id?0.4:1, borderTop: dragOverEx===ex.id?`2px solid ${t.teal}`:'2px solid transparent', transition:'opacity 0.12s ease' }}>
-                                    {ex.is_open_slot ? (
-                                      // Open slot card
-                                      <div style={{ background:t.yellow+'10', border:`1px dashed ${t.yellow}50`, borderRadius:12, padding:'10px 14px', display:'flex', alignItems:'center', gap:10 }}>
-                                        <span style={{ fontSize:18, flexShrink:0 }}>🎲</span>
-                                        <div style={{ flex:1, minWidth:0 }}>
-                                          <div style={{ fontSize:12, fontWeight:800, color:t.yellow }}>Open Slot</div>
-                                          <div style={{ fontSize:11, color:t.textMuted }}>{ex.slot_constraint || "Client's choice"} · {ex.sets}×{ex.reps}</div>
-                                        </div>
-                                        <div style={{ display:'flex', gap:4, flexShrink:0 }}>
-                                          <div title="Drag to reorder" style={{ display:'flex', alignItems:'center', color:t.textMuted, cursor:'grab', fontSize:14, padding:'0 2px', userSelect:'none' }}>⠿</div>
-                                          <button onClick={()=>deleteExercise(block.id, ex.id)}
-                                            style={{ background:'none', border:'none', color:t.red+'60', cursor:'pointer', fontSize:12 }}>✕</button>
-                                        </div>
-                                      </div>
-                                    ) : (
-                                      // Normal exercise card
-                                      <div>
-                                        <div style={{ display:'flex', alignItems:'flex-start', gap:8 }}>
-                                          <div style={{ paddingTop:2, flexShrink:0 }}>
-                                            <span className="role-pill" style={{ background:roleMeta+'18', border:'1px solid '+roleMeta+'40', color:roleMeta }}>
-                                              {ROLE_LABELS[ex.exercise_role] || ex.exercise_role}
-                                            </span>
-                                          </div>
-                                          <div style={{ flex:1, minWidth:0 }}>
-                                            <div style={{ fontSize:13, fontWeight:700, marginBottom:2 }}>{ex.exercise?.name || 'Exercise'}</div>
-                                            <div style={{ display:'flex', alignItems:'center', gap:6, marginBottom:4, position:'relative' }}>
-                                              <button onClick={()=>setGroupingEx(groupingEx===ex.id?null:ex.id)}
-                                                style={{ background: ex.superset_group ? groupColorMap[ex.superset_group]+'22' : t.surfaceHigh, border:'1px solid '+(ex.superset_group ? groupColorMap[ex.superset_group]+'60' : t.border), borderRadius:5, padding:'2px 8px', fontSize:10, fontWeight:800, color: ex.superset_group ? (groupColorMap[ex.superset_group]||t.teal) : t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", letterSpacing:'0.04em' }}>
-                                                {ex.superset_group ? `Group ${ex.superset_group}` : '+ Group'}
-                                              </button>
-                                              {groupingEx === ex.id && (() => {
-                                                const usedLetters = namedGroups.map(([k]) => k)
-                                                const nextLetter = ['A','B','C','D','E','F','G','H'].find(l => !usedLetters.includes(l)) || 'A'
-                                                const chip = { padding:'3px 9px', borderRadius:6, fontSize:11, fontWeight:800, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", letterSpacing:'0.04em' } as const
-                                                return (
-                                                  <>
-                                                    <div onClick={()=>setGroupingEx(null)} style={{ position:'fixed', inset:0, zIndex:60 }} />
-                                                    <div style={{ position:'absolute', zIndex:61, top:'calc(100% + 4px)', left:0, minWidth:210, background:t.surface, border:'1px solid '+t.border, borderRadius:10, boxShadow:'0 12px 32px rgba(0,0,0,0.5)', padding:9 }}>
-                                                      <div style={{ fontSize:9, fontWeight:800, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.06em', marginBottom:6 }}>Group with</div>
-                                                      <div style={{ display:'flex', flexWrap:'wrap', gap:5, marginBottom: ex.superset_group ? 10 : 0 }}>
-                                                        {usedLetters.map(letter => (
-                                                          <button key={letter} onClick={()=>updateExercise(ex.id,'superset_group',letter)}
-                                                            style={{ ...chip, background: ex.superset_group===letter ? (groupColorMap[letter]||t.teal)+'30' : t.surfaceHigh, border:'1px solid '+(ex.superset_group===letter ? (groupColorMap[letter]||t.teal) : t.border), color: groupColorMap[letter]||t.text }}>
-                                                            {letter}
-                                                          </button>
-                                                        ))}
-                                                        <button onClick={()=>updateExercise(ex.id,'superset_group',nextLetter)}
-                                                          style={{ ...chip, background:t.tealDim, border:'1px dashed '+t.teal+'60', color:t.teal }}>
-                                                          + New ({nextLetter})
-                                                        </button>
-                                                        {ex.superset_group && (
-                                                          <button onClick={()=>{ updateExercise(ex.id,'superset_group',''); setGroupingEx(null) }}
-                                                            style={{ ...chip, background:'transparent', border:'1px solid '+t.border, color:t.textMuted }}>
-                                                            Ungroup
-                                                          </button>
-                                                        )}
-                                                      </div>
-                                                      {ex.superset_group && (
-                                                        <>
-                                                          <div style={{ fontSize:9, fontWeight:800, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.06em', marginBottom:6 }}>Type</div>
-                                                          <select value={groupTypes[ex.superset_group]||'straight'} onChange={e=>updateGroupType(block.id, ex.superset_group, e.target.value)}
-                                                            style={{ width:'100%', background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:7, padding:'6px 8px', fontSize:11, fontWeight:700, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", cursor:'pointer' }}>
-                                                            {GROUP_TYPES.map(gt => <option key={gt.value} value={gt.value}>{gt.icon} {gt.label}</option>)}
-                                                          </select>
-                                                        </>
-                                                      )}
-                                                    </div>
-                                                  </>
-                                                )
-                                              })()}
-                                            </div>
-                                            <div style={{ fontSize:11, color:t.textMuted, lineHeight:1.6 }}>
-                                              {ex.sets}×{ex.reps}
-                                              {ex.target_weight ? <span style={{ color:t.text }}> @ {ex.target_weight}</span> : ''}
-                                              {ex.rpe ? <span> · <span style={{ color:t.orange }}>RPE {ex.rpe}</span></span> : ''}
-                                              {ex.tut ? <span> · TUT {ex.tut}</span> : ''}
-                                              {ex.rest_seconds ? <span> · {ex.rest_seconds}s rest</span> : ''}
-                                              {ex.progression_note ? <span style={{ color:t.green }}> · {ex.progression_note}</span> : ''}
-                                            </div>
-                                            {ex.notes && <div style={{ fontSize:10, color:t.textMuted, fontStyle:'italic', marginTop:2 }}>📝 {ex.notes}</div>}
-                                          </div>
-                                          <div style={{ display:'flex', gap:4, flexShrink:0 }}>
-                                            <div title="Drag to reorder" style={{ display:'flex', alignItems:'center', color:t.textMuted, cursor:'grab', fontSize:14, padding:'0 2px', userSelect:'none' }}>⠿</div>
-                                            <button onClick={()=>setEditingEx(editingEx===ex.id?null:ex.id)}
-                                              style={{ background:t.surfaceHigh, border:'none', borderRadius:6, padding:'4px 8px', fontSize:10, color:t.textDim, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                                              {editingEx===ex.id?'done':'edit'}
-                                            </button>
-                                            <button onClick={()=>{ setSwapExId(ex.id); setShowAddEx(block.id); setExSearch(''); setAddExTab('exercise') }}
-                                              style={{ background:t.orangeDim, border:`1px solid ${t.orange}40`, borderRadius:6, padding:'4px 8px', fontSize:10, color:t.orange, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                                              swap
-                                            </button>
-                                            <button onClick={()=>deleteExercise(block.id, ex.id)}
-                                              style={{ background:'none', border:'none', color:t.red+'60', cursor:'pointer', fontSize:12 }}>✕</button>
-                                          </div>
-                                        </div>
-                                        {editingEx===ex.id && (
-                                          <div style={{ background:t.surfaceHigh, borderRadius:12, padding:'12px', marginTop:8 }}>
-                                            <div style={{ display:'flex', gap:4, marginBottom:8 }}>
-                                              {(['reps','time'] as const).map(type => (
-                                                <button key={type} onClick={()=>updateExercise(ex.id,'tracking_type',type)}
-                                                  style={{ padding:'3px 10px', borderRadius:20, border:`1px solid ${(ex.tracking_type||'reps')===type?t.teal:t.border}`, background:(ex.tracking_type||'reps')===type?t.tealDim:'transparent', color:(ex.tracking_type||'reps')===type?t.teal:t.textMuted, cursor:'pointer', fontSize:11, fontWeight:700, fontFamily:"'DM Sans',sans-serif" }}>
-                                                  {type==='reps'?'🔢 Reps':'⏱ Time'}
-                                                </button>
-                                              ))}
-                                            </div>
-                                            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:8, marginBottom:8 }}>
-                                              {([
-                                                ['Sets','sets','number'],
-                                                (ex.tracking_type||'reps')==='time' ? ['Duration (sec)','duration_seconds','number'] : ['Reps','reps','text'],
-                                                ['Weight','target_weight','text']
-                                              ] as [string,string,string][]).map(([lbl,fld,typ])=>(
-                                                <div key={fld}>
-                                                  <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, marginBottom:4 }}>{lbl}</div>
-                                                  <input type={typ} defaultValue={ex[fld]||''} onBlur={e=>updateExercise(ex.id,fld,e.target.value)}
-                                                    style={{ width:'100%', background:t.surface, border:'1px solid '+t.border, borderRadius:7, padding:'6px 8px', fontSize:12, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif" }} />
-                                                </div>
-                                              ))}
-                                            </div>
-                                            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:8, marginBottom:8 }}>
-                                              {([['RPE','rpe','text'],['TUT','tut','text'],['Rest (s)','rest_seconds','number']] as [string,string,string][]).map(([lbl,fld,typ])=>(
-                                                <div key={fld}>
-                                                  <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, marginBottom:4 }}>{lbl}</div>
-                                                  <input type={typ} defaultValue={ex[fld]||''} onBlur={e=>updateExercise(ex.id,fld,e.target.value)}
-                                                    style={{ width:'100%', background:t.surface, border:'1px solid '+t.border, borderRadius:7, padding:'6px 8px', fontSize:12, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif" }} />
-                                                </div>
-                                              ))}
-                                            </div>
-                                            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8, marginBottom:8 }}>
-                                              <div>
-                                                <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, marginBottom:4 }}>Role</div>
-                                                <select defaultValue={ex.exercise_role||'main'} onChange={e=>updateExercise(ex.id,'exercise_role',e.target.value)}
-                                                  style={{ width:'100%', background:t.surface, border:'1px solid '+t.border, borderRadius:7, padding:'6px 8px', fontSize:12, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif" }}>
-                                                  {ROLE_OPTIONS.map(r=><option key={r} value={r}>{ROLE_LABELS[r]}</option>)}
-                                                </select>
-                                              </div>
-                                              <div>
-                                                <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, marginBottom:4 }}>Group (A, B, C)</div>
-                                                <input type="text" defaultValue={ex.superset_group||''} onBlur={e=>updateExercise(ex.id,'superset_group',e.target.value)}
-                                                  placeholder="e.g. A, B"
-                                                  style={{ width:'100%', background:t.surface, border:'1px solid '+t.border, borderRadius:7, padding:'6px 8px', fontSize:12, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif" }} />
-                                              </div>
-                                            </div>
-                                            <div style={{ marginBottom:8 }}>
-                                              <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, marginBottom:4 }}>Progression Note</div>
-                                              <input type="text" defaultValue={ex.progression_note||''} onBlur={e=>updateExercise(ex.id,'progression_note',e.target.value)}
-                                                placeholder="e.g. +2.5kg/week, add 1 rep/session"
-                                                style={{ width:'100%', background:t.surface, border:'1px solid '+t.border, borderRadius:7, padding:'6px 8px', fontSize:12, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif" }} />
-                                            </div>
-                                            <div>
-                                              <div style={{ fontSize:10, fontWeight:700, color:t.textMuted, marginBottom:4 }}>Coach Notes</div>
-                                              <textarea defaultValue={ex.notes||''} onBlur={e=>updateExercise(ex.id,'notes',e.target.value)} rows={2}
-                                                placeholder="Cues, technique reminders..."
-                                                style={{ width:'100%', background:t.surface, border:'1px solid '+t.border, borderRadius:7, padding:'6px 8px', fontSize:12, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", resize:'none', lineHeight:1.5 }} />
-                                            </div>
-                                          </div>
-                                        )}
-                                      </div>
-                                    )}
-                                  </div>
-                                )
-                              })}
-                            </div>
-                          </div>
-                        )
-                      })}
-
-                      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr 1fr', gap:6, marginTop:4 }}>
-                        {[
-                          { role:'warmup',   label:'🔥 Warm-Up',  color:t.teal   },
-                          { role:'main',     label:'💪 Main',     color:t.orange  },
-                          { role:'cooldown', label:'🧘 Cool-Down', color:t.purple },
-                          { role:'finisher', label:'🔴 Finisher', color:t.red    },
-                        ].map(({role, label, color}) => (
-                          <button key={role} onClick={()=>openAddEx(block.id, role)}
-                            style={{ padding:'9px 4px', borderRadius:10, border:`1px dashed ${color}50`, background:color+'12', color, fontSize:11, fontWeight:700, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                      <button onClick={(e)=>{ e.stopPropagation(); setOpenSlotModal({blockId:block.id}); setSlotConstraint(''); setSlotRole('main'); setSlotTracking('reps'); setSlotSets('3'); setSlotReps('8-10'); setSlotDuration('20'); setSlotFilterType('none'); setSlotFilterValue('') }}
-                        style={{ marginTop:6, width:'100%', padding:'8px 4px', borderRadius:10, border:`1px dashed ${t.yellow}50`, background:t.yellow+'10', color:t.yellow, fontSize:11, fontWeight:700, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                        🎲 + Open Slot (Client Chooses)
-                      </button>
-                    </div>
-                  </div>
-                )
-              })}
-
-              <button onClick={()=>openAddDay(activeWeek)}
-                style={{ background:'transparent', border:'2px dashed '+t.border, borderRadius:18, padding:'32px', fontSize:13, fontWeight:700, color:t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", display:'flex', flexDirection:'column' as any, alignItems:'center', gap:8, minHeight:120 }}>
-                <span style={{ fontSize:28 }}>+</span>Add Day
-              </button>
-            </div>
-          </div>
-        )}
+          <WorkoutBuilder
+            key={activeWeek}
+            days={blocksForWeek(activeWeek)} selected={selectedDay} onSelect={selectDay}
+            onChange={next=>edit(blocks.map(b=>next.find(d=>d.id===b.id) || b))}
+            coachId={program.coach_id} clientId={program.client_id} library={exercises} disabled={saving}
+            onAddDay={()=>openAddDay(activeWeek)}
+            onAdd={(id,role)=>{setSwapExId(null);openAddEx(id,role)}}
+            onSlot={blockId=>{
+              setOpenSlotModal({blockId}); setSlotConstraint(''); setSlotRole('main'); setSlotTracking('reps')
+              setSlotSets('3'); setSlotReps('8-10'); setSlotDuration('20'); setSlotFilterType('none'); setSlotFilterValue('')
+            }}
+            onSwap={(id,i)=>{
+              setSwapExId(blocks.find(b=>b.id===id).block_exercises[i].id)
+              setShowAddEx(id);setExSearch('');setExGroup('all');setExEquipment('all');setExMovement('all');setAddExTab('exercise')
+            }}
+            tools={day=><select aria-label="Day actions" value="" onChange={e=>dayAction(day,e.target.value)}>
+              <option value="">Day actions</option>
+              <option value="template">💾 Save to workout library</option>
+              <option value="duplicate">📋 Duplicate day</option>
+              {weeks.filter(w=>w!==activeWeek).map(w=><option key={w} value={w}>Copy to week {w}</option>)}
+              <option value="delete">🗑 Delete day</option>
+            </select>}
+          />
+        </>}
 
         {/* CALENDAR VIEW */}
         {view === 'calendar' && (
           <CalendarView
             blocks={blocks}
             weeks={weeks}
-            programId={programId}
-            supabase={supabase}
-            onBlocksChange={setBlocks}
+            activeWeek={activeWeek} setActiveWeek={setActiveWeek}
+            onBlocksChange={edit}
             onEditWeek={(w) => { setActiveWeek(w); setView('builder') }}
           />
         )}
+        </fieldset>
 
         {/* Add / Swap Exercise Modal */}
         {showAddEx && (
@@ -1365,7 +686,7 @@ export default function ProgramBuilder() {
               {!swapExId && (() => {
                 const addBlock = blocks.find(b => b.id === showAddEx)
                 const addUsed = [...new Set((addBlock?.block_exercises||[]).map((e:any)=>e.superset_group).filter(Boolean))].sort() as string[]
-                const addNext = ['A','B','C','D','E','F','G','H'].find(l=>!addUsed.includes(l)) || 'A'
+                const addNext = addBlock ? nextLetter(addBlock) : 'A'
                 return (
                   <div style={{ display:'flex', gap:8, marginBottom:14, flexWrap:'wrap' as const }}>
                     <div style={{ flex:1, minWidth:110 }}>
@@ -1377,10 +698,10 @@ export default function ProgramBuilder() {
                     <div style={{ flex:1, minWidth:110 }}>
                       <div style={{ fontSize:9, fontWeight:800, color:t.textMuted, textTransform:'uppercase' as const, letterSpacing:'0.06em', marginBottom:4 }}>Group</div>
                       <select value={pendingGroup} style={{ width:'100%', background:t.surfaceHigh, border:'1px solid '+t.border, borderRadius:8, padding:'7px 8px', fontSize:12, fontWeight:700, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", cursor:'pointer' }}
-                        onChange={e=>{ const v=e.target.value; if(v==='__new__'){ setPendingGroup(addNext); setPendingGroupType('straight') } else { setPendingGroup(v); if(v) setPendingGroupType((addBlock?.group_types||{})[v]||'straight') } }}>
+                        onChange={e=>{ const v=e.target.value; if(v==='__new__'){ setPendingGroup(addNext); setPendingGroupType('superset') } else { setPendingGroup(v); if(v) setPendingGroupType((addBlock?.group_types||{})[v]||'straight') } }}>
                         <option value="">None (straight)</option>
                         {addUsed.map(l=><option key={l} value={l}>Group {l}</option>)}
-                        <option value="__new__">+ New group ({addNext})</option>
+                        <option value={pendingGroup===addNext ? addNext : "__new__"}>+ New group ({addNext})</option>
                       </select>
                     </div>
                     {pendingGroup && (
@@ -1397,7 +718,7 @@ export default function ProgramBuilder() {
 
               {/* Tab switcher */}
               <div style={{ display:'flex', background:t.surfaceHigh, borderRadius:10, padding:3, gap:2, marginBottom:16 }}>
-                {([['exercise','🏋️ Exercise Library'],['template','💪 From Workout Library'],['create','✏️ Create New']] as const).map(([id,label])=>(
+                {([['exercise','🏋️ Exercise Library'],['template','💪 From Workout Library'],['create','✏️ Create New']] as const).filter(([tab])=>!swapExId || tab!=='template').map(([id,label])=>(
                   <button key={id} onClick={()=>{ setAddExTab(id); if(id==='create') { setNewExName(exSearch); setNewExImageFile(null) } }}
                     style={{ flex:1, padding:'7px', borderRadius:8, border:'none', background:addExTab===id?t.teal:'transparent', color:addExTab===id?'#000':t.textMuted, fontSize:12, fontWeight:700, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
                     {label}
@@ -1518,7 +839,7 @@ export default function ProgramBuilder() {
                         muscles: newExMuscle ? [newExMuscle] : [],
                         ...(newExEquipment && { equipment: newExEquipment }),
                         ...(newExMovement  && { movement_pattern: newExMovement }),
-                      }).select('id, name').single()
+                      }).select(libraryColumns).single()
                       if (error) { alert('Could not create: ' + error.message); setNewExSaving(false); return }
                       // Optional image/GIF upload — stored in same bucket as videos under <id>/image.<ext>
                       if (created && newExImageFile) {
@@ -1529,21 +850,18 @@ export default function ProgramBuilder() {
                         if (!upErr) {
                           const { data: { publicUrl } } = supabase.storage.from('exercise-videos').getPublicUrl(path)
                           await supabase.from('exercises').update({ image_url: publicUrl }).eq('id', created.id)
+                          created.image_url=publicUrl
                         }
                       }
-                      // Reload exercises so the new one appears in search.
-                      const [{ data: p1 }, { data: p2 }] = await Promise.all([
-                        supabase.from('exercises').select('*').order('name').range(0, 999),
-                        supabase.from('exercises').select('*').order('name').range(1000, 1999),
-                      ])
-                      setExercises([...(p1 || []), ...(p2 || [])])
+                      if(created)setExercises(prev=>[created,...prev])
                       setNewExName(''); setNewExEquipment(''); setNewExMuscle(''); setNewExMovement('')
                       setNewExImageFile(null)
                       setNewExSaving(false)
                       // Add the new exercise straight into the block with the
                       // Role/Group chosen at the top of the modal (same as the
                       // Exercise Library tab), instead of making the coach re-find it.
-                      if (created) await addExercise(showAddEx!, created.id)
+                      if (created && swapExId) swapExercise(swapExId,created.id,created)
+                      else if (created) addExercise(showAddEx!,created.id,created)
                       else setAddExTab('exercise')
                     }}
                     style={{ width:'100%', padding:'12px', borderRadius:11, border:'none',
@@ -1605,8 +923,8 @@ export default function ProgramBuilder() {
 
         {/* Send to Client Modal */}
         {showSend && (
-          <div onClick={()=>setShowSend(false)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.85)', backdropFilter:'blur(10px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:20 }}>
-            <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, width:'100%', maxWidth:440, padding:28 }}>
+          <div onClick={()=>!sending && setShowSend(false)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.85)', backdropFilter:'blur(10px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:20 }}>
+            <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, width:'100%', maxHeight:"90dvh",overflowY:"auto",maxWidth:440, padding:28 }}>
               <div style={{ fontSize:18, fontWeight:800, marginBottom:4 }}>📤 Send to Client</div>
               <div style={{ fontSize:13, color:t.textMuted, marginBottom:20, lineHeight:1.6 }}>
                 Creates a <strong style={{ color:t.text }}>workout session</strong> for each scheduled day in the program calendar.
@@ -1617,9 +935,16 @@ export default function ProgramBuilder() {
                 <label style={{ fontSize:11, fontWeight:700, color:t.textMuted, textTransform:'uppercase' as const, letterSpacing:'0.08em', display:'block', marginBottom:6 }}>
                   Program Start Date
                 </label>
-                <input type="date" value={sendStartDate} onChange={e=>setSendStartDate(e.target.value)}
+                <input type="date" disabled={sending||sendDone} value={sendStartDate} onChange={e=>setSendStartDate(e.target.value)}
                   style={{ width:'100%', background:'#161624', border:'1px solid '+t.border, borderRadius:10, padding:'11px 14px', fontSize:13, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", colorScheme:'dark' as const }} />
                 <div style={{ fontSize:11, color:t.textMuted, marginTop:6 }}>Week 1 starts on the Monday of this date's week.</div>
+                <div style={{marginTop:12,fontSize:13,lineHeight:1.7}}>
+                  <strong>{preview.length} workouts · {blocks.length-preview.length} empty or unscheduled days skipped</strong>
+                  {sendStartDate && <div style={{maxHeight:145,overflowY:'auto'}}>
+                    {preview.map(d=><div key={d.id}>{d.date} · {d.name}</div>)}
+                  </div>}
+                  {!preview.length && <p>Choose a weekday on a day with at least one exercise.</p>}
+                </div>
               </div>
 
               <div style={{ marginBottom:20 }}>
@@ -1627,8 +952,8 @@ export default function ProgramBuilder() {
                   If sessions already exist
                 </label>
                 <div style={{ display:'flex', gap:8 }}>
-                  {([['add','➕ Add on top','Keep existing sessions and add these'],['replace','🔄 Replace assigned','Remove existing assigned sessions first']] as const).map(([val,label,desc])=>(
-                    <div key={val} onClick={()=>setSendMode(val)}
+                  {([['add','➕ Add on top','Keep existing sessions and add these'],['replace','🔄 Replace assigned','Replace unstarted assignments from this program only']] as const).map(([val,label,desc])=>(
+                    <div key={val} onClick={()=>!sending && !sendDone && setSendMode(val)}
                       style={{ flex:1, padding:'12px', borderRadius:12, border:'1px solid '+(sendMode===val?t.teal:t.border), background:sendMode===val?t.tealDim:'transparent', cursor:'pointer', transition:'all .15s' }}>
                       <div style={{ fontSize:12, fontWeight:700, color:sendMode===val?t.teal:t.text, marginBottom:3 }}>{label}</div>
                       <div style={{ fontSize:10, color:t.textMuted, lineHeight:1.4 }}>{desc}</div>
@@ -1642,12 +967,12 @@ export default function ProgramBuilder() {
               )}
 
               <div style={{ display:'flex', gap:10 }}>
-                <button onClick={()=>setShowSend(false)} style={{ flex:1, background:'transparent', border:'1px solid '+t.border, borderRadius:11, padding:'11px', fontSize:13, fontWeight:700, color:t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                  Cancel
+                <button disabled={sending} onClick={()=>setShowSend(false)} style={{ flex:1, background:'transparent', border:'1px solid '+t.border, borderRadius:11, padding:'11px', fontSize:13, fontWeight:700, color:t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
+                  {sendDone?'Close':'Cancel'}
                 </button>
-                <button onClick={sendToClient} disabled={sending||sendDone}
+                <button onClick={sendToClient} disabled={sending||sendDone||!sendStartDate||!preview.length}
                   style={{ flex:2, background:sendDone?t.green:'linear-gradient(135deg,'+t.orange+','+t.orange+'cc)', border:'none', borderRadius:11, padding:'11px', fontSize:13, fontWeight:800, color:'#000', cursor:sending||sendDone?'not-allowed':'pointer', fontFamily:"'DM Sans',sans-serif", opacity:sending?0.7:1, transition:'background .3s' }}>
-                  {sendDone ? '✓ Sessions Created!' : sending ? 'Sending...' : '📤 Send Workouts'}
+                  {sendDone ? '✓ Scheduled '+sentCount+' workouts' : sending ? 'Sending...' : '📤 Send Workouts'}
                 </button>
               </div>
             </div>
@@ -1735,8 +1060,8 @@ export default function ProgramBuilder() {
           <div style={{ position:'fixed', top:'50%', left:'50%', transform:'translate(-50%,-50%)', background:t.surface, border:'1px solid '+t.border, borderRadius:20, padding:24, width:'92%', maxWidth:520, zIndex:301, fontFamily:"'DM Sans',sans-serif", maxHeight:'90vh', overflowY:'auto' as const }}>
             <div style={{ fontSize:16, fontWeight:800, marginBottom:6 }}>✨ Bulk progression</div>
             <div style={{ fontSize:12, color:t.textMuted, marginBottom:18, lineHeight:1.5 }}>
-              Walks every week after week 1 and bumps loads relative to the previous week.
-              Skips RPE-only / non-numeric loads. Cumulative — week 3 = +2× the increment, etc.
+              Adjust matching lifts from the previous week. Only numeric weights change.
+              Pound increments skip kg. Review the draft before saving.
             </div>
 
             <div style={{ marginBottom:14 }}>
@@ -1779,9 +1104,9 @@ export default function ProgramBuilder() {
                 {bulkResult ? 'Close' : 'Cancel'}
               </button>
               {!bulkResult && (
-                <button onClick={applyBulkProgression} disabled={bulkRunning}
-                  style={{ padding:'9px 16px', borderRadius:9, border:'none', background: bulkRunning ? t.surfaceHigh : 'linear-gradient(135deg,'+t.orange+','+t.orange+'cc)', color:'#000', fontSize:12, fontWeight:800, cursor: bulkRunning ? 'not-allowed' : 'pointer', fontFamily:"'DM Sans',sans-serif" }}>
-                  {bulkRunning ? 'Applying...' : 'Apply progression'}
+                <button onClick={applyBulkProgression}
+                  style={{ padding:'9px 16px', borderRadius:9, border:'none', background: 'linear-gradient(135deg,'+t.orange+','+t.orange+'cc)', color:'#000', fontSize:12, fontWeight:800, cursor: 'pointer', fontFamily:"'DM Sans',sans-serif" }}>
+                  Apply to draft
                 </button>
               )}
             </div>
@@ -2047,13 +1372,11 @@ export default function ProgramBuilder() {
 // ── CalendarView ─────────────────────────────────────────────────────────
 const DAYS = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
 
-function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEditWeek }: {
-  blocks: any[], weeks: number[], programId: string, supabase: any,
-  onBlocksChange: (b: any[]) => void, onEditWeek: (w: number) => void
+function CalendarView({ blocks, weeks, activeWeek, setActiveWeek, onBlocksChange, onEditWeek }: {
+  blocks:any[], weeks:number[], activeWeek:number, setActiveWeek:(week:number)=>void,
+  onBlocksChange:(b:any[])=>void, onEditWeek:(w:number)=>void
 }) {
-  const [activeWeek, setActiveWeek] = useState(weeks[0] || 1)
-  const [assigning, setAssigning] = useState<string|null>(null)
-  const [saving, setSaving] = useState(false)
+  const [assigning,setAssigning]=useState<string|null>(null)
 
   const weekBlocks = blocks.filter(b => b.week_number === activeWeek)
   const scheduled = weekBlocks.filter(b => b.day_of_week)
@@ -2063,31 +1386,14 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
 
   const [dragging, setDragging] = useState<string|null>(null)
   const [hoverDay, setHoverDay] = useState('')
-  const [pending, setPending] = useState<{ block:any, day:string|null }|null>(null)
-  const [moveError, setMoveError] = useState('')
-  const assignDay = (id:string, day:string|null) => {
-    const block = weekBlocks.find(b=>b.id===id)
-    if (saving || !block || block.day_of_week===day) return
+  function assignDay(id:string,day:string|null){
+    const block=weekBlocks.find(b=>b.id===id)
+    if(!block || block.day_of_week===day)return
     setAssigning(null)
-    setMoveError('')
-    setPending({ block, day })
-  }
-  const saveDay = async () => {
-    if (!pending || saving) return
-    const { block, day } = pending
-    setSaving(true)
-    try {
-      const query = supabase.from('workout_blocks').update({ day_of_week:day })
-        .eq('id',block.id).eq('program_id',programId).eq('week_number',activeWeek)
-      const { data, error } = await (block.day_of_week == null ? query.is('day_of_week',null) : query.eq('day_of_week',block.day_of_week)).select('id').single()
-      if (error || !data) throw new Error(error?.message || 'Refresh the program and try again.')
-      onBlocksChange(blocks.map(b => b.id===block.id ? { ...b, day_of_week:day } : b))
-      setPending(null)
-    } catch (err:any) { setMoveError(err.message) }
-    finally { setSaving(false) }
+    onBlocksChange(blocks.map(b=>b.id===id?{...b,day_of_week:day}:b))
   }
   const dragProps = (id:string) => ({
-    draggable:!saving && !pending,
+    draggable:true,
     onDragStart:(e:React.DragEvent) => {
       e.dataTransfer.effectAllowed='move'
       e.dataTransfer.setData('text/plain',id)
@@ -2104,25 +1410,20 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
       <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:20, flexWrap:'wrap' as const }}>
         <span style={{ fontSize:12, fontWeight:700, color:t.textMuted }}>Week:</span>
         {weeks.map((w,i) => (
-          <button key={w} disabled={saving || !!pending} onClick={()=>{setAssigning(null);setActiveWeek(w)}}
+          <button key={w} onClick={()=>{setAssigning(null);setActiveWeek(w)}}
             style={{ padding:'5px 14px', borderRadius:20, border:'1px solid '+(activeWeek===w?WEEK_COLORS[i%8]+'60':t.border), background:activeWeek===w?WEEK_COLORS[i%8]+'18':'transparent', color:activeWeek===w?WEEK_COLORS[i%8]:t.textMuted, fontSize:12, fontWeight:700, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", transition:'all 0.15s' }}>
             Week {w}
           </button>
         ))}
-        <button disabled={saving || !!pending} onClick={()=>onEditWeek(activeWeek)}
+        <button onClick={()=>onEditWeek(activeWeek)}
           style={{ marginLeft:'auto', padding:'5px 14px', borderRadius:20, border:'1px solid '+t.border, background:'transparent', color:t.textDim, fontSize:11, fontWeight:700, cursor:'pointer', fontFamily:"'DM Sans',sans-serif" }}>
           ✏️ Edit in Builder
         </button>
       </div>
 
-      {pending ? <div style={{ border:'1px solid '+t.orange, padding:14, borderRadius:12, marginBottom:12, display:'flex', flexWrap:'wrap', alignItems:'center', gap:12 }}>
-        <strong style={{ flex:1, fontSize:14 }}>{pending.block.day_label || pending.block.name} · {pending.block.day_of_week || 'Unscheduled'} → {pending.day || 'Unscheduled'}</strong>
-        {moveError && <span role="alert" style={{ color:t.red }}>{moveError}</span>}
-        <button disabled={saving} onClick={()=>setPending(null)} style={{ color:t.textDim, background:'none', border:0, cursor:'pointer' }}>Cancel</button>
-        <button disabled={saving} onClick={saveDay} style={{ padding:'9px 18px', color:'#111', fontWeight:800, background:t.orange, cursor:'pointer', border:0, borderRadius:8 }}>{saving?'Saving…':'Save move'}</button>
-      </div> : <div style={{ fontSize:13, color:t.textDim, marginBottom:14 }}>Drag a workout onto a day, or choose a workout and then a day. These changes apply to the program plan.</div>}
-      {/* 7-column grid */}
-      <div style={{ display:'grid', gridTemplateColumns:'repeat(7,1fr)', gap:8, marginBottom:16 }}>
+      <div style={{color:t.textDim,fontSize:13,paddingBottom:14}}>Drag a workout onto a day or choose a workout and a day. Save changes to update the plan.</div>
+      <div style={{overflowX:'auto',marginBottom:16}}>
+      <div style={{display:'grid',gridTemplateColumns:'repeat(7,minmax(0,1fr))',gap:8,minWidth:810}}>
         {DAYS.map(day => (
           <div key={day} style={{ textAlign:'center', padding:'8px 4px', fontSize:12, fontWeight:800, color:t.textMuted, background:t.surface, border:'1px solid '+t.border, borderRadius:10 }}>
             {day}
@@ -2144,7 +1445,7 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
               )}
               {dayBlocks.map(block => (
                 <div key={block.id} {...dragProps(block.id)} style={{ cursor:'grab', background:t.surfaceHigh, border:'1px solid '+(assigning===block.id?t.teal:t.border), borderRadius:8, padding:'8px 10px', marginBottom:6, position:'relative' as const }}>
-                  <button disabled={!!pending} onClick={e=>{e.stopPropagation();setAssigning(assigning===block.id?null:block.id)}}
+                  <button onClick={e=>{e.stopPropagation();setAssigning(assigning===block.id?null:block.id)}}
                     style={{ background:'none', padding:0, marginBottom:6, color:t.textDim, border:0, fontSize:11, cursor:'pointer' }}>⠿ Move</button>
                   <div style={{ fontSize:11, fontWeight:800, color:t.teal, marginBottom:3, paddingRight:16 }}>{block.day_label || block.name}</div>
                   <div style={{ fontSize:10, color:t.textMuted, marginBottom:4 }}>{exCount(block)} exercise{exCount(block)!==1?'s':''}</div>
@@ -2154,7 +1455,7 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
                     </div>
                   ))}
                   {exCount(block) > 3 && <div style={{ fontSize:9, color:t.textMuted, marginTop:2 }}>+{exCount(block)-3} more</div>}
-                  <button disabled={!!pending} onClick={e=>{ e.stopPropagation(); assignDay(block.id, null) }}
+                  <button onClick={e=>{ e.stopPropagation(); assignDay(block.id, null) }}
                     style={{ position:'absolute', top:5, right:6, background:'none', border:'none', color:t.textMuted, cursor:'pointer', fontSize:11, lineHeight:1, padding:2 }} title="Remove">✕</button>
                 </div>
               ))}
@@ -2163,6 +1464,7 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
         })}
       </div>
 
+      </div>
       {/* Assign prompt banner */}
       {assigning && (
         <div style={{ background:t.tealDim, border:'1px solid '+t.teal+'40', borderRadius:12, padding:'12px 16px', marginBottom:16, display:'flex', alignItems:'center', gap:10 }}>
@@ -2189,7 +1491,7 @@ function CalendarView({ blocks, weeks, programId, supabase, onBlocksChange, onEd
           <div style={{ display:'flex', gap:10, flexWrap:'wrap' as const }}>
             {unscheduled.map(block => (
               <div key={block.id} {...dragProps(block.id)}
-                onClick={() => { if (!pending) setAssigning(assigning===block.id ? null : block.id) }}
+                onClick={() => { setAssigning(assigning===block.id ? null : block.id) }}
                 style={{ background:assigning===block.id?t.tealDim:t.surface, border:'1px solid '+(assigning===block.id?t.teal:t.border), borderRadius:12, padding:'12px 16px', cursor:'pointer', minWidth:160, transition:'all 0.15s' }}>
                 <div style={{ fontSize:13, fontWeight:800, color:assigning===block.id?t.teal:t.text, marginBottom:3 }}>{block.day_label || block.name}</div>
                 <div style={{ fontSize:11, color:t.textMuted, marginBottom:6 }}>{exCount(block)} exercise{exCount(block)!==1?'s':''}</div>

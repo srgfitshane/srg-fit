@@ -112,6 +112,7 @@ export async function POST(req: Request) {
         exercise_role: e.exercise_role || 'main',
         superset_group: e.superset_group || null,
         group_type: e.group_type || null,
+        tempo: e.tempo || null,
         tut: e.tut || null,
         rpe: e.rpe || null,
         progression_note: e.progression_note || null,

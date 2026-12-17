@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react'
 import { createClient } from '@/lib/supabase-browser'
 import { useRouter } from 'next/navigation'
+import { copyProgramDays, templateRows } from '@/lib/workout-builder'
 
 const t = {
   bg:"#080810", surface:"#0f0f1a", surfaceUp:"#161624", surfaceHigh:"#1d1d2e", border:"#252538",
@@ -112,28 +113,11 @@ export default function ProgramsList() {
 
     if (!newProg) { setCopying(false); return }
 
-    // Copy all workout blocks
-    const { data: blocks } = await supabase
-      .from('workout_blocks')
-      .select(`*, block_exercises(*)`)
-      .eq('program_id', showAssign.id)
-    for (const block of (blocks || [])) {
-      const { data: nb } = await supabase.from('workout_blocks').insert({
-        program_id: newProg.id,
-        name: block.name, day_label: block.day_label, block_label: block.block_label,
-        week_number: block.week_number, order_index: block.order_index,
-        group_types: block.group_types || {},
-      }).select().single()
-      if (nb) {
-        for (const ex of (block.block_exercises || [])) {
-          await supabase.from('block_exercises').insert({
-            block_id: nb.id, exercise_id: ex.exercise_id, sets: ex.sets, reps: ex.reps,
-            target_weight: ex.target_weight, rest_seconds: ex.rest_seconds, rpe: ex.rpe,
-            tut: ex.tut, superset_group: ex.superset_group, exercise_role: ex.exercise_role,
-            notes: ex.notes, order_index: ex.order_index, progression_note: ex.progression_note,
-          })
-        }
-      }
+    try {await copyProgramDays(supabase,showAssign.id,newProg.id)}
+    catch(err:any){
+      setCopying(false)
+      alert('The program was created but its workouts could not be copied. '+err.message)
+      return
     }
     router.push('/dashboard/coach/programs/'+newProg.id)
   }
@@ -184,27 +168,8 @@ export default function ProgramsList() {
         active: false,
       }).select().single()
       if (newProg) {
-        const { data: blocks } = await supabase
-          .from('workout_blocks')
-          .select(`*, block_exercises(*)`)
-          .eq('program_id', p.id)
-        for (const block of (blocks || [])) {
-          const { data: nb } = await supabase.from('workout_blocks').insert({
-            program_id: newProg.id, name: block.name, day_label: block.day_label,
-            block_label: block.block_label, week_number: block.week_number,
-            order_index: block.order_index, group_types: block.group_types || {},
-          }).select().single()
-          if (nb) {
-            for (const ex of (block.block_exercises || [])) {
-              await supabase.from('block_exercises').insert({
-                block_id: nb.id, exercise_id: ex.exercise_id, sets: ex.sets, reps: ex.reps,
-                target_weight: ex.target_weight, rest_seconds: ex.rest_seconds, rpe: ex.rpe,
-                tut: ex.tut, superset_group: ex.superset_group, exercise_role: ex.exercise_role,
-                notes: ex.notes, order_index: ex.order_index, progression_note: ex.progression_note,
-              })
-            }
-          }
-        }
+        try {await copyProgramDays(supabase,p.id,newProg.id)}
+        catch(err:any){alert('The program was created but its workouts could not be copied. '+err.message)}
         load()
       }
       setDuping(false)
@@ -212,35 +177,20 @@ export default function ProgramsList() {
 
     const handleSaveToLibrary = async (e: React.MouseEvent) => {
       e.stopPropagation()
-      const { data: { user } } = await supabase.auth.getUser()
-      const { data: blocks } = await supabase
-        .from('workout_blocks').select(`*, block_exercises(*, exercise:exercises(name))`)
-        .eq('program_id', p.id).order('week_number').order('order_index')
-      if (!blocks || blocks.length === 0) { alert('No exercises to save.'); return }
-      for (const block of blocks) {
-        const exes = (block.block_exercises || []).sort((a:any,b:any) => a.order_index - b.order_index)
-        if (exes.length === 0) continue
-        const { data: tmpl } = await supabase.from('workout_templates').insert({
-          coach_id: user?.id,
-          title: block.day_label || block.name || p.name,
-          notes_coach: `Saved from: ${p.name}`,
-        }).select().single()
-        if (!tmpl) continue
-        await supabase.from('workout_template_exercises').insert(
-          exes.map((ex:any, i:number) => ({
-            template_id: tmpl.id,
-            exercise_id: ex.exercise_id,
-            exercise_name: ex.exercise?.name || '',
-            sets_prescribed: ex.sets || 3,
-            reps_prescribed: ex.reps || '8-12',
-            weight_prescribed: ex.target_weight || '',
-            rest_seconds: ex.rest_seconds || 90,
-            notes: ex.notes || null,
-            order_index: i,
-          }))
-        )
+      const {data:blocks,error}=await supabase.from('workout_blocks').select('*, block_exercises(*,exercise:exercises(name,movement_pattern))')
+        .eq('program_id',p.id).order('week_number').order('order_index')
+      if(error){alert(error.message);return}
+      let saved=0
+      for(const day of blocks || []){
+        if(!day.block_exercises.length)continue
+        const rows=templateRows({...day,block_exercises:[...day.block_exercises].sort((a,b)=>a.order_index-b.order_index)})
+        const result=await supabase.rpc('save_builder_template',{
+          p_id:null,p_template:{title:day.day_label || day.name || p.name,category:'strength',difficulty:'intermediate',tags:[]},p_rows:rows,
+        })
+        if(result.error || !result.data){alert('Saved '+saved+' workouts. Could not save '+day.name+'. '+(result.error?.message || ''));return}
+        saved++
       }
-      alert(`${blocks.length} day${blocks.length !== 1 ? 's' : ''} from "${p.name}" saved to Workout Library ✓`)
+      alert(saved ? 'Saved '+saved+' workouts to the library.' : 'No exercises to save.')
     }
 
     const handleDelete = async (e: React.MouseEvent) => {

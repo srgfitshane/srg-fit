@@ -131,6 +131,10 @@ interface SessionExercise {
   slot_filled_by_client?: boolean | null
   superset_group?: string | null
   group_type?: string | null
+  tempo?: string | null
+  tut?: string | null
+  rpe?: string | null
+  progression_note?: string | null
 }
 
 type WorkoutCompleteProps = {
@@ -2290,6 +2294,12 @@ ${candidateList}`
                             </div>
                           )}
 
+                    {(ex.tempo || ex.rpe || ex.tut) && (
+                      <div style={{fontSize:12,lineHeight:1.6,marginBottom:6,color:t.text}}>
+                        {[ex.rpe && 'Target RPE '+ex.rpe, ex.tempo && 'Tempo '+ex.tempo, ex.tut && 'Time under tension '+ex.tut].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                    {ex.progression_note && <div style={{fontSize:12,lineHeight:1.6,marginBottom:8,color:t.orange}}>Progression · {ex.progression_note}</div>}
                           {ex.notes_coach && <div style={{fontSize:11,color:t.orange,marginBottom:10}}>📌 {ex.notes_coach}</div>}
                           {ex.original_exercise_name && <div style={{fontSize:11,color:t.teal,marginBottom:10}}>↔ Swapped from {ex.original_exercise_name}{ex.swap_reason?` · ${ex.swap_reason}`:''}</div>}
 

@@ -3,6 +3,8 @@ import { useState, useEffect, useCallback } from 'react'
 import { createClient } from '@/lib/supabase-browser'
 import { useRouter } from 'next/navigation'
 import { localDateStr } from '@/lib/date'
+import WorkoutBuilder from '@/components/coach/WorkoutBuilder'
+import { loadLibrary, planChanges, rowError, templateDay, templateRows, withRows, type Day } from '@/lib/workout-builder'
 
 const t = {
   bg:'#080810', surface:'#0f0f1a', surfaceUp:'#161624', surfaceHigh:'#1d1d2e',
@@ -24,49 +26,6 @@ const CATEGORIES = [
 ]
 const catMeta = (c: string) => CATEGORIES.find(x => x.value === c) || CATEGORIES[5]
 
-const GROUP_COLORS_WB = ['#00c9b1', '#f5a623', '#8b5cf6', '#22c55e', '#f472b6', '#ef4444']
-const ROLE_OPTIONS_WB = ['main','secondary','accessory','variation','warmup','cooldown','finisher']
-const ROLE_COLORS_WB: Record<string,string> = {
-  main: '#f5a623', secondary: '#00c9b1', accessory: '#8b5cf6',
-  variation: '#eab308', warmup: '#38bdf8', cooldown: '#f472b6', finisher: '#ef4444',
-}
-const ROLE_LABELS_WB: Record<string,string> = {
-  main:'Main', secondary:'Secondary', accessory:'Accessory',
-  variation:'Variation', warmup:'Warm-up', cooldown:'Cool-down', finisher:'Finisher',
-}
-const GROUP_TYPES_WB = [
-  { value:'straight', label:'Straight Sets', icon:'\u25b6' },
-  { value:'superset', label:'Superset', icon:'\u26a1' },
-  { value:'triset', label:'Tri-Set', icon:'\u25b3' },
-  { value:'circuit', label:'Circuit', icon:'\u21bb' },
-  { value:'amrap', label:'AMRAP', icon:'\u2191' },
-  { value:'emom', label:'EMOM', icon:'\u23f1' },
-]
-
-interface TemplateEx {
-  id?: string
-  exercise_id: string | null
-  exercise_name: string
-  exercise_type: string
-  sets_prescribed: number
-  reps_prescribed: string
-  weight_prescribed: string
-  rest_seconds: number
-  notes: string
-  order_index: number
-  tracking_type: 'reps' | 'time'
-  duration_seconds: number
-  exercise_role: 'main' | 'secondary' | 'accessory' | 'variation' | 'warmup' | 'cooldown' | 'finisher'
-  superset_group: string
-  progression_note: string
-  tut: string
-  rpe: string
-  // Open slot fields — coach defines filter (optional), client picks exercise at runtime
-  is_open_slot?: boolean
-  slot_filter_type?: 'muscle' | 'movement' | 'equipment' | 'none' | null
-  slot_filter_value?: string | null
-  slot_constraint?: string | null
-}
 
 type View = 'list' | 'build'
 
@@ -97,12 +56,7 @@ export default function CoachWorkoutsPage() {
   const [slotFilterType, setSlotFilterType] = useState<'muscle'|'movement'|'equipment'|'none'>('none')
   const [slotFilterValue, setSlotFilterValue] = useState('')
   const [swapIdx,      setSwapIdx]      = useState<number|null>(null) // index being swapped
-  const [pendingRole,  setPendingRole]  = useState<'warmup'|'main'|'cooldown'|'finisher'>('main')
-  const [dragIndex, setDragIndex] = useState<number|null>(null)
-  const [dropIndex, setDropIndex] = useState<number|null>(null)
-  const [editingBuildEx, setEditingBuildEx] = useState<number|null>(null)
-  const [groupingBuildEx, setGroupingBuildEx] = useState<number|null>(null)
-  const [buildGroupTypes, setBuildGroupTypes] = useState<Record<string,string>>({})
+  const [loadError,setLoadError]=useState('')
   const [actionModal,setActionModal]= useState<any>(null) // {template, action}
   const [actionForm, setActionForm] = useState({ client_id:'', date:'', program_id:'', resource_group_id:'' })
   const [actionSaving,setActionSaving]=useState(false)
@@ -126,22 +80,22 @@ export default function CoachWorkoutsPage() {
   }, [])
 
   const load = useCallback(async () => {
+    try {
+    setLoadError('')
     const { data:{ user } } = await supabase.auth.getUser()
     if (!user) { router.push('/login'); return }
     setCoachId(user.id)
 
     const [
-      { data: tmpl },
-      { data: exs1 },
-      { data: exs2 },
+      { data: tmpl, error:templateError },
+      library,
       { data: cls },
       { data: progs },
       { data: rgroups },
     ] = await Promise.all([
       supabase.from('workout_templates').select(`*, workout_template_exercises(*)`)
         .eq('coach_id', user.id).order('created_at', { ascending: false }),
-      supabase.from('exercises').select('id, name, muscles, movement_pattern, difficulty, equipment').order('name').range(0, 999),
-      supabase.from('exercises').select('id, name, muscles, movement_pattern, difficulty, equipment').order('name').range(1000, 1999),
+      loadLibrary(supabase),
       supabase.from('clients')
         .select('id, profile_id, profiles!profile_id(full_name)')
         .eq('coach_id', user.id).eq('active', true),
@@ -150,8 +104,9 @@ export default function CoachWorkoutsPage() {
       supabase.from('content_groups').select('id, name, icon, color').eq('coach_id', user.id),
     ])
 
+    if(templateError)throw templateError
     setTemplates(tmpl || [])
-    setExercises([...(exs1 || []), ...(exs2 || [])])
+    setExercises(library)
     setPrograms(progs || [])
     setResourceGroups(rgroups || [])
 
@@ -160,7 +115,8 @@ export default function CoachWorkoutsPage() {
       full_name: Array.isArray(c.profiles) ? c.profiles[0]?.full_name : c.profiles?.full_name || 'Unknown'
     }))
     setClients(clientsWithNames)
-    setLoading(false)
+    }catch(err:any){setLoadError(err.message || 'Could not load the workout library.')}
+    finally {setLoading(false)}
   }, [])
 
   // ── Builder state ──────────────────────────────────────────────────────
@@ -168,12 +124,60 @@ export default function CoachWorkoutsPage() {
     title: '', category: 'strength', difficulty: 'intermediate',
     estimated_minutes: '', description: '', notes_coach: '', tags: ''
   })
-  const [buildExercises, setBuildExercises] = useState<TemplateEx[]>([])
+  const [day,setDay]=useState<Day>(()=>templateDay({title:'New workout'},[]))
 
+  const [saveError,setSaveError]=useState('')
+  const [draftIssue,setDraftIssue]=useState(false)
+  const [draftReady,setDraftReady]=useState('')
+  const [initial,setInitial]=useState('')
+  const draftKey='workout-template:'+coachId+':'+(editing?.id || autoAssignClient || 'new')+':'+(autoAssignDate || '')
+  const buildExercises=day.block_exercises
+  const dirty=draftReady===draftKey && JSON.stringify([day,form])!==initial
+
+  useEffect(()=>{
+    if(!coachId || view!=='build' || loading || draftReady===draftKey)return
+    setInitial(JSON.stringify([day,form]))
+    setSaveError('')
+    try {
+      const draft=JSON.parse(sessionStorage.getItem(draftKey) || 'null')
+      if(draft?.day && draft.form && (!editing || draft.version===editing.updated_at)){
+        setDay(draft.day)
+        setForm(draft.form)
+      }else if(draft){
+        setSaveError('The saved workout changed since your draft. Showing the latest saved version.')
+      }
+    }catch {setDraftIssue(true)}
+    setDraftReady(draftKey)
+  },[coachId,view,loading,draftKey,draftReady,editing,day,form])
+  useEffect(()=>{
+    if(view!=='build' || draftReady!==draftKey)return
+    try {
+      if(dirty)sessionStorage.setItem(draftKey,JSON.stringify({day,form,version:editing?.updated_at}))
+      else sessionStorage.removeItem(draftKey)
+      setDraftIssue(false)
+    }catch {setDraftIssue(true)}
+    if(!dirty)return
+    const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=true}
+    window.addEventListener('beforeunload',warn)
+    return ()=>window.removeEventListener('beforeunload',warn)
+  },[view,draftReady,draftKey,editing,day,form,dirty])
+
+  function closeEditor(discard=false) {
+    if(discard && !confirm('Discard your unsaved changes?'))return
+    if(discard)try{sessionStorage.removeItem(draftKey)}catch{}
+    if(autoAssignClient){
+      setDraftReady('')
+      router.push(autoAssignReturn || '/dashboard/coach')
+      return
+    }
+    setView('list')
+    setDraftReady('')
+    setSaveError('')
+  }
   function openNew() {
     setEditing(null)
     setForm({ title:'', category:'strength', difficulty:'intermediate', estimated_minutes:'', description:'', notes_coach:'', tags:'' })
-    setBuildExercises([])
+    setDay(templateDay({title:'New workout'},exercises))
     setView('build')
   }
 
@@ -188,67 +192,19 @@ export default function CoachWorkoutsPage() {
       notes_coach: tmpl.notes_coach || '',
       tags: (tmpl.tags || []).join(', '),
     })
-    const exs = (tmpl.workout_template_exercises || [])
-      .sort((a:any,b:any) => a.order_index - b.order_index)
-      .map((e:any) => ({
-        ...e,
-        notes: e.notes || '',
-        tracking_type: e.tracking_type || 'reps',
-        duration_seconds: e.duration_seconds || 30,
-        exercise_role: e.exercise_role || 'main',
-        superset_group: e.superset_group || '',
-        progression_note: e.progression_note || '',
-        tut: e.tut || '',
-        is_open_slot: !!e.is_open_slot,
-        slot_filter_type: e.slot_filter_type || null,
-        slot_filter_value: e.slot_filter_value || null,
-        slot_constraint: e.slot_constraint || null,
-      }))
-    setBuildExercises(exs)
+    setDay(templateDay(tmpl,exercises))
     setView('build')
   }
 
-  function addExToTemplate(ex: any) {
-    if (buildExercises.some(e => e.exercise_id === ex.id)) return
-    setBuildExercises(prev => [...prev, {
-      exercise_id: ex.id, exercise_name: ex.name,
-      exercise_type: ex.movement_pattern || 'strength',
-      sets_prescribed: 3, reps_prescribed: '8-12',
-      weight_prescribed: '', rest_seconds: 90,
-      notes: '', order_index: prev.length,
-      tracking_type: 'reps', duration_seconds: 30,
-      exercise_role: pendingRole,
-      superset_group: '', progression_note: '', tut: '', rpe: '',
-    }])
-  }
-
   function addOpenSlot() {
-    // Matches program builder semantics: constraint is the label, filter is optional
-    // If filter is 'none', any exercise qualifies
-    const constraint = slotConstraint.trim() || "Client's Choice"
-    const isTime = slotTracking === 'time'
-    setBuildExercises(prev => [...prev, {
-      exercise_id: null,
-      exercise_name: constraint, // Display label is the constraint text
-      exercise_type: slotFilterType === 'movement' ? slotFilterValue : 'strength',
-      sets_prescribed: parseInt(slotSets) || 3,
-      reps_prescribed: isTime ? '' : slotReps,
-      weight_prescribed: '',
-      rest_seconds: 90,
-      notes: '',
-      order_index: prev.length,
-      tracking_type: slotTracking,
-      duration_seconds: isTime ? (parseInt(slotDuration) * 60 || 1200) : 30,
-      exercise_role: slotRole,
-      superset_group: '',
-      progression_note: '',
-      tut: '',
-      rpe: '',
-      is_open_slot: true,
-      slot_filter_type: slotFilterType !== 'none' ? slotFilterType : null,
-      slot_filter_value: slotFilterType !== 'none' ? slotFilterValue : null,
-      slot_constraint: constraint,
-    }])
+    setDay(withRows(day,[...buildExercises,{
+      id:crypto.randomUUID(),exercise_id:null,sets:parseInt(slotSets)||3,
+      reps:slotTracking==='time'?'':slotReps,rest_seconds:90,order_index:buildExercises.length,
+      tracking_type:slotTracking,duration_seconds:slotTracking==='time'?parseInt(slotDuration)*60:null,
+      exercise_role:slotRole,is_open_slot:true,slot_constraint:slotConstraint.trim() || 'Client’s choice',
+      slot_filter_type:slotFilterType==='none'?null:slotFilterType,
+      slot_filter_value:slotFilterType==='none'?null:slotFilterValue,
+    }]))
     // Reset for next slot
     setShowSlotPicker(false)
     setSlotConstraint(''); setSlotRole('main')
@@ -256,151 +212,32 @@ export default function CoachWorkoutsPage() {
     setSlotFilterType('none'); setSlotFilterValue('')
   }
 
-  function updateBuildEx(idx: number, field: keyof TemplateEx, val: any) {
-    setBuildExercises(prev => prev.map((e,i) => i===idx ? {...e,[field]:val} : e))
-  }
-
-  function removeBuildEx(idx: number) {
-    setBuildExercises(prev => prev.filter((_,i)=>i!==idx).map((e,i)=>({...e,order_index:i})))
-  }
-
-  // Reorder only within the displayed group so dragging never breaks a superset.
-  function moveEx(from:number, to:number | undefined) {
-    if (to == null || from===to || saving) return
-    const group = buildExercises[from].superset_group?.trim() || ''
-    const positions = buildExercises.flatMap((ex,i) => (ex.superset_group?.trim() || '')===group ? [i] : [])
-    if (!positions.includes(to)) return
-    const rows = positions.map(i=>buildExercises[i])
-    rows.splice(positions.indexOf(to),0,...rows.splice(positions.indexOf(from),1))
-    const next = [...buildExercises]
-    positions.forEach((idx,i)=>{ next[idx] = { ...rows[i], order_index:idx } })
-    setBuildExercises(next)
-    setEditingBuildEx(null)
-    setGroupingBuildEx(null)
-  }
-
   async function saveTemplate() {
-    try { await persistTemplate() }
-    catch {
-      setSaving(false)
-      alert('Could not confirm the save. Check your connection and calendar before retrying.')
-    }
-  }
-
-  async function persistTemplate() {
-    if (!form.title.trim() || buildExercises.length === 0) return
+    if(saving || !form.title.trim() || !buildExercises.length)return
+    const issue=rowError(day)
+    if(issue){setSaveError(issue);return}
+    const minutes=Number(form.estimated_minutes || 0)
+    if(!Number.isInteger(minutes) || minutes<0){setSaveError('Check the workout duration.');return}
     setSaving(true)
-
-    // Snapshot exercises NOW before any async calls can reset state
-    const exercisesSnapshot = [...buildExercises]
-    console.log('[saveTemplate] autoAssignClient:', autoAssignClient, 'exercises:', exercisesSnapshot.length, 'names:', exercisesSnapshot.map(e=>e.exercise_name))
-
-    // If arriving from ScheduleTab, send everything to the API route atomically
-    if (autoAssignClient) {
-      const res = await fetch('/api/workouts/save-and-assign', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          template: {
-            title: form.title.trim(),
-            category: form.category,
-            difficulty: form.difficulty,
-            estimated_minutes: form.estimated_minutes ? parseInt(form.estimated_minutes) : null,
-            description: form.description || null,
-            notes_coach: form.notes_coach || null,
-            tags: form.tags ? form.tags.split(',').map((s:string)=>s.trim()).filter(Boolean) : [],
-          },
-          exercises: exercisesSnapshot.map((e,i) => ({
-            exercise_id: e.exercise_id,
-            exercise_name: e.exercise_name,
-            exercise_type: e.exercise_type,
-            sets_prescribed: e.sets_prescribed,
-            reps_prescribed: e.reps_prescribed,
-            weight_prescribed: e.weight_prescribed || null,
-            rest_seconds: e.rest_seconds,
-            notes: e.notes || null,
-            order_index: i,
-            tracking_type: e.tracking_type || 'reps',
-            duration_seconds: e.tracking_type === 'time' ? e.duration_seconds : null,
-            exercise_role: e.exercise_role || 'main',
-            superset_group: e.superset_group || null,
-            group_type: e.superset_group ? (buildGroupTypes[e.superset_group] || 'straight') : null,
-            progression_note: e.progression_note || null,
-            tut: e.tut || null,
-            rpe: e.rpe || null,
-            is_open_slot: !!e.is_open_slot,
-            slot_filter_type: e.slot_filter_type || null,
-            slot_filter_value: e.slot_filter_value || null,
-            slot_constraint: e.slot_constraint || null,
-          })),
-          client_id: autoAssignClient,
-          scheduled_date: autoAssignDate || null,
+    setSaveError('')
+    try {
+      const response=await fetch(autoAssignClient?'/api/workouts/save-and-assign':'/api/workouts/save-template',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          template:{...form,title:form.title.trim(),estimated_minutes:minutes || null,
+            description:form.description || null,notes_coach:form.notes_coach || null,
+            tags:form.tags.split(',').map(s=>s.trim()).filter(Boolean)},
+          template_id:editing?.id || null, exercises:templateRows(day),
+          client_id:autoAssignClient,scheduled_date:autoAssignDate || null,
         }),
       })
-      if (res.ok) {
-        router.push(autoAssignReturn || '/dashboard/coach')
-      } else {
-        const failure = await res.json().catch(()=>null)
-        alert(failure?.error || 'Save failed — please try again')
-        setSaving(false)
-      }
-      return
-    }
-
-    // Normal save (library only — not from calendar)
-    // Uses server-side API to bypass RLS issues with workout_template_exercises
-    const payload = {
-      title: form.title.trim(),
-      category: form.category,
-      difficulty: form.difficulty,
-      estimated_minutes: form.estimated_minutes ? parseInt(form.estimated_minutes) : null,
-      description: form.description || null,
-      notes_coach: form.notes_coach || null,
-      tags: form.tags ? form.tags.split(',').map((s:string)=>s.trim()).filter(Boolean) : [],
-    }
-
-    const res = await fetch('/api/workouts/save-template', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        template: payload,
-        template_id: editing?.id || null,
-        exercises: exercisesSnapshot.map((e,i) => ({
-          exercise_id: e.exercise_id,
-          exercise_name: e.exercise_name,
-          exercise_type: e.exercise_type,
-          sets_prescribed: e.sets_prescribed,
-          reps_prescribed: e.reps_prescribed,
-          weight_prescribed: e.weight_prescribed || null,
-          rest_seconds: e.rest_seconds,
-          notes: e.notes || null,
-          order_index: i,
-          tracking_type: e.tracking_type || 'reps',
-          duration_seconds: e.tracking_type === 'time' ? e.duration_seconds : null,
-          exercise_role: e.exercise_role || 'main',
-          superset_group: e.superset_group || null,
-          group_type: e.superset_group ? (buildGroupTypes[e.superset_group] || 'straight') : null,
-          progression_note: e.progression_note || null,
-          tut: e.tut || null,
-          rpe: e.rpe || null,
-          is_open_slot: !!e.is_open_slot,
-          slot_filter_type: e.slot_filter_type || null,
-          slot_filter_value: e.slot_filter_value || null,
-          slot_constraint: e.slot_constraint || null,
-        })),
-      }),
-    })
-
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}))
-      alert('Save failed: ' + (err.error || 'Unknown error'))
-      setSaving(false)
-      return
-    }
-
-    await load()
-    setSaving(false)
-    setView('list')
+      const result=await response.json()
+      if(!response.ok || !result.template_id || (autoAssignClient && !result.session_id))throw new Error(result.error || 'Save could not be confirmed.')
+      try {sessionStorage.removeItem(draftKey)}catch{}
+      closeEditor()
+      if(!autoAssignClient)await load()
+    }catch(err:any){setSaveError(err.message || 'Check the library and calendar before retrying.')}
+    finally {setSaving(false)}
   }
 
   async function deleteTemplate(id: string) {
@@ -408,44 +245,11 @@ export default function CoachWorkoutsPage() {
     setTemplates(prev => prev.filter(t => t.id !== id))
   }
 
-  async function duplicateTemplate(tmpl: any) {
-    const { data: newTmpl } = await supabase.from('workout_templates').insert({
-      coach_id: coachId,
-      title: `${tmpl.title} (copy)`,
-      category: tmpl.category,
-      difficulty: tmpl.difficulty,
-      estimated_minutes: tmpl.estimated_minutes,
-      description: tmpl.description,
-      notes_coach: tmpl.notes_coach,
-      tags: tmpl.tags,
-    }).select().single()
-    if (newTmpl) {
-      const exs = (tmpl.workout_template_exercises || [])
-        .sort((a: any, b: any) => a.order_index - b.order_index)
-      if (exs.length > 0) {
-        await supabase.from('workout_template_exercises').insert(
-          exs.map((e: any, i: number) => ({
-            template_id: newTmpl.id,
-            exercise_id: e.exercise_id,
-            exercise_name: e.exercise_name,
-            exercise_type: e.exercise_type,
-            sets_prescribed: e.sets_prescribed,
-            reps_prescribed: e.reps_prescribed,
-            weight_prescribed: e.weight_prescribed,
-            rest_seconds: e.rest_seconds,
-            notes: e.notes,
-            order_index: i,
-            tracking_type: e.tracking_type || 'reps',
-            duration_seconds: e.duration_seconds,
-            exercise_role: e.exercise_role || 'main',
-            is_open_slot: !!e.is_open_slot,
-            slot_filter_type: e.slot_filter_type || null,
-            slot_filter_value: e.slot_filter_value || null,
-            slot_constraint: e.slot_constraint || null,
-          }))
-        )
-      }
-    }
+  async function duplicateTemplate(tmpl:any) {
+    const {data,error}=await supabase.rpc('save_builder_template',{
+      p_id:null,p_template:{...tmpl,title:tmpl.title+' (copy)'},p_rows:templateRows(templateDay(tmpl,exercises)),
+    })
+    if(error || !data){alert(error?.message || 'Could not duplicate this workout.');return}
     await load()
   }
 
@@ -458,6 +262,7 @@ export default function CoachWorkoutsPage() {
   async function executeAction() {
     if (!actionModal) return
     setActionSaving(true)
+    try {
     const { template, action } = actionModal
     if (action === 'client') {
       if (!actionForm.client_id) { setActionSaving(false); return }
@@ -473,7 +278,8 @@ export default function CoachWorkoutsPage() {
         }),
       })
 
-      if (res.ok && client?.profile_id) {
+      if(!res.ok)throw new Error((await res.json()).error || 'Assignment failed.')
+      if (client?.profile_id) {
         const { data: { session: authSession } } = await supabase.auth.getSession()
         if (authSession?.access_token) {
           fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/send-notification`, {
@@ -498,44 +304,20 @@ export default function CoachWorkoutsPage() {
     if (action === 'program') {
       // Add as a workout_block to an existing program
       if (!actionForm.program_id) { setActionSaving(false); return }
-      const exs = (template.workout_template_exercises || [])
-        .sort((a:any,b:any) => a.order_index - b.order_index)
-
-      // Get current max order_index for this program
-      const { data: existingBlocks } = await supabase
-        .from('workout_blocks').select('order_index').eq('program_id', actionForm.program_id)
-        .order('order_index', { ascending: false }).limit(1)
-      const nextOrder = existingBlocks?.[0]?.order_index != null ? existingBlocks[0].order_index + 1 : 0
-
-      const { data: block } = await supabase.from('workout_blocks').insert({
-        program_id: actionForm.program_id,
-        name: template.title,
-        block_label: template.category,
-        order_index: nextOrder,
-        group_types: {},
-      }).select().single()
-
-      if (block) {
-        await supabase.from('block_exercises').insert(
-          exs.map((e:any, i:number) => ({
-            block_id: block.id,
-            exercise_id: e.exercise_id,
-            sets: e.sets_prescribed,
-            reps: e.reps_prescribed,
-            target_weight: e.weight_prescribed || null,
-            rest_seconds: e.rest_seconds,
-            notes: e.notes || null,
-            order_index: i,
-          }))
-        )
-      }
+      const {data:existing,error}=await supabase.from('workout_blocks').select('order_index')
+        .eq('program_id',actionForm.program_id).eq('week_number',1).order('order_index',{ascending:false}).limit(1)
+      if(error)throw error
+      const added=templateDay(template,exercises,1,(existing?.[0]?.order_index ?? -1)+1)
+      added.block_label=template.category
+      const result=await supabase.rpc('save_builder_days',{p_program:actionForm.program_id,...planChanges([],[added])})
+      if(result.error || result.data!==1)throw result.error || new Error('Could not add workout to program.')
     }
 
     if (action === 'resource') {
       // Save as a content_item of type 'workout'
       const exs = (template.workout_template_exercises || [])
         .sort((a:any,b:any) => a.order_index - b.order_index)
-      await supabase.from('content_items').insert({
+      const {error}=await supabase.from('content_items').insert({
         coach_id: coachId,
         group_id: actionForm.resource_group_id || null,
         title: template.title,
@@ -550,10 +332,11 @@ export default function CoachWorkoutsPage() {
           prescription: [e.sets_prescribed, e.reps_prescribed].filter(Boolean).join('x') + (e.weight_prescribed ? ` @ ${e.weight_prescribed}` : '')
         })),
       })
+      if(error)throw error
     }
-
-    setActionSaving(false)
     setActionModal(null)
+    }catch(err:any){alert(err.message || 'Could not complete this action.')}
+    finally {setActionSaving(false)}
   }
 
   // ── Filtered exercises (used in modal) ────────────────────────────────────
@@ -596,10 +379,10 @@ export default function CoachWorkoutsPage() {
       <div style={{minHeight:'100vh',background:t.bg,color:t.text,fontFamily:"'DM Sans',sans-serif"}}>
 
         {/* Top bar */}
-        <div style={{background:t.surface,borderBottom:`1px solid ${t.border}`,padding:'0 24px',display:'flex',alignItems:'center',height:60,gap:12}}>
+        <div className="wb-toolbar" style={{background:t.surface,borderBottom:`1px solid ${t.border}`,display:'flex',alignItems:'center',gap:12}}>
           {view === 'build' ? (
-            <button onClick={()=>setView('list')} style={{background:'none',border:'none',color:t.textMuted,cursor:'pointer',fontSize:13,fontWeight:600,fontFamily:"'DM Sans',sans-serif"}}>
-              ← Back to Library
+            <button disabled={saving} onClick={()=>closeEditor()} style={{background:'none',border:'none',color:t.textMuted,cursor:'pointer',fontSize:13,fontWeight:600,fontFamily:"'DM Sans',sans-serif"}}>
+              {autoAssignClient?'← Calendar':'← Back to Library'}
             </button>
           ) : (
             <button onClick={()=>router.push('/dashboard/coach')} style={{background:'none',border:'none',color:t.textMuted,cursor:'pointer',fontSize:13,fontWeight:600,fontFamily:"'DM Sans',sans-serif"}}>
@@ -622,6 +405,14 @@ export default function CoachWorkoutsPage() {
             </button>
           )}
         </div>
+        {loadError && <div className="wb-actions" role="alert">{loadError} <button onClick={load}>Retry</button></div>}
+        {view==='build' && (dirty || saveError) && <div className="wb-actions" role="status">
+          {saveError && <span role="alert">{saveError}</span>}
+          {dirty && <>
+            <span>{draftIssue?'Draft storage unavailable. Save before leaving.':'Unsaved changes in this tab.'}</span>
+            <button disabled={saving} onClick={()=>closeEditor(true)}>Discard changes</button>
+          </>}
+        </div>}
 
         {/* ── LIST VIEW ── */}
         {view === 'list' && (
@@ -731,17 +522,16 @@ export default function CoachWorkoutsPage() {
           </div>
         )}
 
-        {/* ── BUILD VIEW ── */}
-        {view === 'build' && (
-          <div style={{maxWidth:720,margin:'0 auto',padding:24}}>
-
-            {/* Workout details */}
-            <div style={{background:t.surface,border:`1px solid ${t.border}`,borderRadius:14,padding:20,marginBottom:16}}>
-              <div style={{fontSize:11,fontWeight:800,color:t.textMuted,textTransform:'uppercase',letterSpacing:'0.08em',marginBottom:14}}>Workout Details</div>
-              <div style={{marginBottom:12}}>
-                <label style={{fontSize:11,color:t.textDim,display:'block',marginBottom:4}}>Title *</label>
-                <input value={form.title} onChange={e=>setForm(p=>({...p,title:e.target.value}))} placeholder="e.g. Upper Body Push — Week 1" style={inp}/>
-              </div>
+        {view==='build' && (
+          <fieldset disabled={saving || draftReady!==draftKey} style={{minWidth:0,border:0}}>
+            <WorkoutBuilder days={[day]} selected={day.id} onChange={next=>{setDay(next[0]);setSaveError('')}}
+              onSelect={()=>{}} coachId={coachId} library={exercises} clientId={autoAssignClient || undefined}
+              onSlot={()=>setShowSlotPicker(true)} onEstimate={minutes=>setForm({...form,estimated_minutes:String(minutes)})} disabled={saving}
+              onSwap={(_,index)=>{setSwapIdx(index);setSearchEx('');setExGroup('all');setExMovement('all');setExEquipment('all');setShowExPicker(true)}}>
+              <div className="wb-info">
+                <input aria-label="Workout title" placeholder="Name your workout" value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/>
+                <details>
+                  <summary>📝 Workout details · {catMeta(form.category).label} · {form.estimated_minutes ? form.estimated_minutes+' min' : 'Optional duration'}</summary>
               <div style={{display:'grid',gridTemplateColumns:'1fr 1fr 1fr',gap:10,marginBottom:12}}>
                 <div>
                   <label style={{fontSize:11,color:t.textDim,display:'block',marginBottom:4}}>Category</label>
@@ -759,7 +549,7 @@ export default function CoachWorkoutsPage() {
                 </div>
                 <div>
                   <label style={{fontSize:11,color:t.textDim,display:'block',marginBottom:4}}>Est. Duration (min)</label>
-                  <input type="number" value={form.estimated_minutes} onChange={e=>setForm(p=>({...p,estimated_minutes:e.target.value}))} placeholder="45" style={inp}/>
+                  <input type="number" value={form.estimated_minutes} onChange={e=>setForm(p=>({...p,estimated_minutes:e.target.value}))} placeholder="Optional" style={inp}/>
                 </div>
               </div>
               <div style={{marginBottom:10}}>
@@ -774,230 +564,10 @@ export default function CoachWorkoutsPage() {
                 <label style={{fontSize:11,color:t.textDim,display:'block',marginBottom:4}}>Tags (comma-separated)</label>
                 <input value={form.tags} onChange={e=>setForm(p=>({...p,tags:e.target.value}))} placeholder="push, chest, upper body" style={inp}/>
               </div>
-            </div>
-
-            {/* Exercise list — program builder style with groups */}
-            {(() => {
-              // Group exercises by superset_group
-              const groups: Record<string, {idx:number,ex:typeof buildExercises[0]}[]> = {}
-              const groupOrder: Record<string, number> = {}
-              buildExercises.forEach((ex, idx) => {
-                const g = ex.superset_group?.trim() || '__none__'
-                if (!groups[g]) { groups[g] = []; groupOrder[g] = idx }
-                groups[g].push({idx, ex})
-              })
-              const groupEntries = Object.entries(groups).sort(([a],[b]) => (groupOrder[a]??999) - (groupOrder[b]??999))
-              const namedGroups = groupEntries.filter(([k]) => k !== '__none__')
-              const groupColorMap: Record<string,string> = {}
-              namedGroups.forEach(([k], i) => { groupColorMap[k] = GROUP_COLORS_WB[i % GROUP_COLORS_WB.length] })
-
-              if (buildExercises.length === 0) return (
-                <div style={{background:t.surface,border:`2px dashed ${t.border}`,borderRadius:14,padding:'40px 32px',textAlign:'center',marginBottom:12}}>
-                  <div style={{fontSize:36,marginBottom:12}}>💪</div>
-                  <div style={{fontSize:14,fontWeight:700,marginBottom:6,color:t.textDim}}>No exercises yet</div>
-                  <div style={{fontSize:12,color:t.textMuted}}>Use the buttons below to add exercises by section</div>
-                </div>
-              )
-
-              return (
-                <div style={{marginBottom:12}}>
-                  {groupEntries.map(([groupKey, groupExes]) => {
-                    const isNamed = groupKey !== '__none__'
-                    const gc = groupColorMap[groupKey] || t.teal
-                    const gType = buildGroupTypes[groupKey] || 'straight'
-
-                    return (
-                      <div key={groupKey} style={{marginBottom: isNamed ? 16 : 8}}>
-                        {/* Group header with label + type selector */}
-                        {isNamed && (
-                          <div style={{display:'flex',alignItems:'center',gap:8,marginBottom:8}}>
-                            <div style={{background:gc+'18',border:'1px solid '+gc+'40',borderRadius:6,padding:'3px 10px',fontSize:11,fontWeight:900,color:gc,letterSpacing:'0.08em',flexShrink:0}}>
-                              {groupKey}
-                            </div>
-                            <select value={gType}
-                              onChange={e => setBuildGroupTypes(prev => ({...prev, [groupKey]: e.target.value}))}
-                              style={{background:t.surfaceHigh,border:'1px solid '+t.border,borderRadius:7,padding:'3px 8px',fontSize:11,fontWeight:700,color:t.textDim,outline:'none',fontFamily:"'DM Sans',sans-serif",cursor:'pointer',flex:1}}>
-                              {GROUP_TYPES_WB.map(gt => (
-                                <option key={gt.value} value={gt.value}>{gt.icon} {gt.label}</option>
-                              ))}
-                            </select>
-                            <div style={{height:1,background:gc+'20',width:16,flexShrink:0}} />
-                          </div>
-                        )}
-
-                        {/* Exercises in group */}
-                        <div style={{paddingLeft: isNamed ? 10 : 0, borderLeft: isNamed ? '2px solid '+gc+'30' : 'none'}}>
-                          {groupExes.map(({idx: i, ex}, row) => {
-                            const droppable = dragIndex!==null && groupExes.some(g=>g.idx===dragIndex) && dragIndex!==i
-                            const roleMeta = ROLE_COLORS_WB[ex.exercise_role] || t.teal
-                            const isEditing = editingBuildEx === i
-                            return (
-                              <div key={i}
-                                onDragOver={e=>{ if (droppable) {e.preventDefault();setDropIndex(i)} }}
-                                onDrop={e=>{e.preventDefault();if(droppable && dragIndex!==null)moveEx(dragIndex,i);setDragIndex(null);setDropIndex(null)}}
-                                style={{marginBottom:10, outline:dropIndex===i?'2px solid '+t.orange:undefined,borderRadius:8,opacity:dragIndex===i?0.5:1}}>
-                                <div style={{display:'flex',alignItems:'flex-start',gap:8}}>
-                                  {groupExes.length>1 && <span draggable={!saving} title="Drag to reorder within this group"
-                                    onDragStart={e=>{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',String(i));setDragIndex(i)}}
-                                    onDragEnd={()=>{setDragIndex(null);setDropIndex(null)}}
-                                    style={{cursor:'grab',color:t.textDim,fontSize:20,userSelect:'none'}}>⠿</span>}
-                                  <div style={{paddingTop:2,flexShrink:0}}>
-                                    <span style={{display:'inline-flex',alignItems:'center',padding:'2px 7px',borderRadius:5,fontSize:9,fontWeight:800,letterSpacing:'0.06em',textTransform:'uppercase' as const,background:roleMeta+'18',border:'1px solid '+roleMeta+'40',color:roleMeta}}>
-                                      {ROLE_LABELS_WB[ex.exercise_role] || ex.exercise_role}
-                                    </span>
-                                  </div>
-                                  <div style={{flex:1,minWidth:0}}>
-                                    <div style={{fontSize:13,fontWeight:700,marginBottom:2,display:'flex',alignItems:'center',gap:6,flexWrap:'wrap'}}>
-                                      {ex.is_open_slot && (
-                                        <span style={{fontSize:16,flexShrink:0}}>🎲</span>
-                                      )}
-                                      {ex.is_open_slot ? (
-                                        <span style={{color:t.yellow,fontWeight:800}}>Open Slot</span>
-                                      ) : (
-                                        <span>{ex.exercise_name}</span>
-                                      )}
-                                    </div>
-                                    {ex.is_open_slot && (
-                                      <div style={{fontSize:11,color:t.textMuted,marginBottom:4,lineHeight:1.5}}>
-                                        {ex.slot_constraint || "Client's choice"}
-                                        {ex.slot_filter_type && ex.slot_filter_value && (
-                                          <span style={{marginLeft:6,color:t.yellow}}>
-                                            · {ex.slot_filter_type === 'muscle' ? '💪' : ex.slot_filter_type === 'movement' ? '🔄' : '🏋️'} {ex.slot_filter_value}
-                                          </span>
-                                        )}
-                                      </div>
-                                    )}
-                                    <div style={{display:'flex',alignItems:'center',gap:6,marginBottom:4}}>
-                                      <button onClick={() => setGroupingBuildEx(groupingBuildEx === i ? null : i)}
-                                        style={{background: ex.superset_group ? (groupColorMap[ex.superset_group]||t.teal)+'22' : t.surfaceHigh, border:'1px solid '+(ex.superset_group ? (groupColorMap[ex.superset_group]||t.teal)+'60' : t.border), borderRadius:5, padding:'2px 8px', fontSize:10, fontWeight:800, color: ex.superset_group ? (groupColorMap[ex.superset_group]||t.teal) : t.textMuted, cursor:'pointer', fontFamily:"'DM Sans',sans-serif", letterSpacing:'0.04em'}}>
-                                        {ex.superset_group ? `Group ${ex.superset_group}` : '+ Group'}
-                                      </button>
-                                      {groupingBuildEx === i && (
-                                        <input autoFocus defaultValue={ex.superset_group || ''} placeholder="A, B, C..."
-                                          onBlur={e => { updateBuildEx(i, 'superset_group', e.target.value.trim()); setGroupingBuildEx(null) }}
-                                          onKeyDown={e => { if (e.key==='Enter'||e.key==='Escape') { updateBuildEx(i,'superset_group',(e.target as HTMLInputElement).value.trim()); setGroupingBuildEx(null) }}}
-                                          style={{width:60,background:t.surface,border:'1px solid '+t.teal+'60',borderRadius:5,padding:'2px 7px',fontSize:11,color:t.text,outline:'none',fontFamily:"'DM Sans',sans-serif"}} />
-                                      )}
-                                    </div>
-                                    <div style={{fontSize:11,color:t.textMuted,lineHeight:1.6}}>
-                                      {ex.sets_prescribed}×{ex.tracking_type==='time'?(ex.duration_seconds||'—')+'s':ex.reps_prescribed}
-                                      {ex.weight_prescribed?<span style={{color:t.text}}> @ {ex.weight_prescribed}</span>:''}
-                                      {ex.tut?<span> · TUT {ex.tut}</span>:''}
-                                      {ex.rest_seconds?<span> · {ex.rest_seconds}s rest</span>:''}
-                                      {ex.progression_note?<span style={{color:t.green}}> · {ex.progression_note}</span>:''}
-                                    </div>
-                                    {ex.notes && <div style={{fontSize:10,color:t.textMuted,fontStyle:'italic',marginTop:2}}>📝 {ex.notes}</div>}
-                                  </div>
-                                  <div style={{display:'flex',gap:4,flexShrink:0}}>
-                                    <div style={{display:'flex',flexDirection:'column',gap:2}}>
-                                      <button disabled={!groupExes[row-1]} onClick={()=>moveEx(i,groupExes[row-1]?.idx)} style={{background:t.tealDim,border:'1px solid '+t.teal+'40',borderRadius:5,padding:'2px 6px',fontSize:12,color:!groupExes[row-1]?t.textMuted:t.teal,cursor:!groupExes[row-1]?'default':'pointer',lineHeight:1}}>▲</button>
-                                      <button disabled={!groupExes[row+1]} onClick={()=>moveEx(i,groupExes[row+1]?.idx)} style={{background:t.tealDim,border:'1px solid '+t.teal+'40',borderRadius:5,padding:'2px 6px',fontSize:12,color:!groupExes[row+1]?t.textMuted:t.teal,cursor:!groupExes[row+1]?'default':'pointer',lineHeight:1}}>▼</button>
-                                    </div>
-                                    <button onClick={()=>setEditingBuildEx(isEditing?null:i)}
-                                      style={{background:t.surfaceHigh,border:'none',borderRadius:6,padding:'4px 8px',fontSize:10,color:t.textDim,cursor:'pointer',fontFamily:"'DM Sans',sans-serif"}}>
-                                      {isEditing?'done':'edit'}
-                                    </button>
-                                    {!ex.is_open_slot && (
-                                      <button onClick={()=>{ setSwapIdx(i); setSearchEx(''); setExGroup('all'); setExMovement('all'); setExEquipment('all'); setShowExPicker(true) }}
-                                        style={{background:t.orangeDim,border:'1px solid '+t.orange+'40',borderRadius:6,padding:'4px 8px',fontSize:10,color:t.orange,cursor:'pointer',fontFamily:"'DM Sans',sans-serif"}}>swap</button>
-                                    )}
-                                    <button onClick={()=>removeBuildEx(i)} style={{background:'none',border:'none',color:t.red+'60',cursor:'pointer',fontSize:12}}>✕</button>
-                                  </div>
-                                </div>
-                                {isEditing && (
-                                  <div style={{background:t.surfaceHigh,borderRadius:12,padding:'12px',marginTop:8}}>
-                                    <div style={{display:'flex',gap:4,marginBottom:8}}>
-                                      {(['reps','time'] as const).map(type => (
-                                        <button key={type} onClick={()=>updateBuildEx(i,'tracking_type',type)}
-                                          style={{padding:'3px 10px',borderRadius:20,border:'1px solid '+(ex.tracking_type===type?t.teal:t.border),background:ex.tracking_type===type?t.tealDim:'transparent',color:ex.tracking_type===type?t.teal:t.textMuted,cursor:'pointer',fontSize:11,fontWeight:700,fontFamily:"'DM Sans',sans-serif"}}>
-                                          {type==='reps'?'🔢 Reps':'⏱ Time'}
-                                        </button>
-                                      ))}
-                                    </div>
-                                    <div style={{display:'grid',gridTemplateColumns:'1fr 1fr 1fr',gap:8,marginBottom:8}}>
-                                      {([
-                                        ['Sets','sets_prescribed','number'],
-                                        ex.tracking_type==='time' ? ['Duration (sec)','duration_seconds','number'] : ['Reps','reps_prescribed','text'],
-                                        ['Weight','weight_prescribed','text']
-                                      ] as [string,string,string][]).map(([lbl,fld,typ])=>(
-                                        <div key={fld}>
-                                          <div style={{fontSize:10,fontWeight:700,color:t.textMuted,marginBottom:4}}>{lbl}</div>
-                                          <input type={typ} value={(ex as any)[fld]||''} placeholder={lbl==='Sets'?'3':lbl==='Reps'?'8-12':''}
-                                            onChange={e=>updateBuildEx(i,fld as keyof TemplateEx,typ==='number'?parseInt(e.target.value)||0:e.target.value)}
-                                            style={{width:'100%',background:t.surface,border:'1px solid '+t.border,borderRadius:7,padding:'6px 8px',fontSize:12,color:t.text,outline:'none',fontFamily:"'DM Sans',sans-serif"}} />
-                                        </div>
-                                      ))}
-                                    </div>
-                                    <div style={{display:'grid',gridTemplateColumns:'1fr 1fr 1fr',gap:8,marginBottom:8}}>
-                                      {([['RPE','rpe','text'],['TUT','tut','text'],['Rest (s)','rest_seconds','number']] as [string,string,string][]).map(([lbl,fld,typ])=>(
-                                        <div key={fld}>
-                                          <div style={{fontSize:10,fontWeight:700,color:t.textMuted,marginBottom:4}}>{lbl}</div>
-                                          <input type={typ} value={(ex as any)[fld]||''} placeholder={lbl==='Rest (s)'?'90':''}
-                                            onChange={e=>updateBuildEx(i,fld as keyof TemplateEx,typ==='number'?parseInt(e.target.value)||0:e.target.value)}
-                                            style={{width:'100%',background:t.surface,border:'1px solid '+t.border,borderRadius:7,padding:'6px 8px',fontSize:12,color:t.text,outline:'none',fontFamily:"'DM Sans',sans-serif"}} />
-                                        </div>
-                                      ))}
-                                    </div>
-                                    <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:8,marginBottom:8}}>
-                                      <div>
-                                        <div style={{fontSize:10,fontWeight:700,color:t.textMuted,marginBottom:4}}>Role</div>
-                                        <select value={ex.exercise_role||'main'} onChange={e=>updateBuildEx(i,'exercise_role',e.target.value)}
-                                          style={{width:'100%',background:t.surface,border:'1px solid '+t.border,borderRadius:7,padding:'6px 8px',fontSize:12,color:t.text,outline:'none',fontFamily:"'DM Sans',sans-serif"}}>
-                                          {ROLE_OPTIONS_WB.map(r=><option key={r} value={r}>{ROLE_LABELS_WB[r]}</option>)}
-                                        </select>
-                                      </div>
-                                      <div>
-                                        <div style={{fontSize:10,fontWeight:700,color:t.textMuted,marginBottom:4}}>Group (A, B, C...)</div>
-                                        <input type="text" value={ex.superset_group||''} onChange={e=>updateBuildEx(i,'superset_group',e.target.value)}
-                                          placeholder="e.g. A, B"
-                                          style={{width:'100%',background:t.surface,border:'1px solid '+t.border,borderRadius:7,padding:'6px 8px',fontSize:12,color:t.text,outline:'none',fontFamily:"'DM Sans',sans-serif"}} />
-                                      </div>
-                                    </div>
-                                    <div style={{marginBottom:8}}>
-                                      <div style={{fontSize:10,fontWeight:700,color:t.textMuted,marginBottom:4}}>Progression Note</div>
-                                      <input type="text" value={ex.progression_note||''} onChange={e=>updateBuildEx(i,'progression_note',e.target.value)}
-                                        placeholder="e.g. +2.5kg/week, add 1 rep/session"
-                                        style={{width:'100%',background:t.surface,border:'1px solid '+t.border,borderRadius:7,padding:'6px 8px',fontSize:12,color:t.text,outline:'none',fontFamily:"'DM Sans',sans-serif"}} />
-                                    </div>
-                                    <div>
-                                      <div style={{fontSize:10,fontWeight:700,color:t.textMuted,marginBottom:4}}>Coach Notes</div>
-                                      <input value={ex.notes||''} onChange={e=>updateBuildEx(i,'notes',e.target.value)}
-                                        placeholder="Cues, technique reminders..."
-                                        style={{width:'100%',background:t.surface,border:'1px solid '+t.border,borderRadius:7,padding:'6px 8px',fontSize:12,color:t.text,outline:'none',fontFamily:"'DM Sans',sans-serif"}} />
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            )
-                          })}
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )
-            })()}
-
-              {/* Role-based add buttons */}
-              <div style={{display:'grid',gridTemplateColumns:'1fr 1fr 1fr 1fr',gap:6,marginBottom:8}}>
-                {([
-                  {role:'warmup',   label:'🔥 Warm-Up',   color:t.teal},
-                  {role:'main',     label:'💪 Main',       color:t.orange},
-                  {role:'cooldown', label:'🧘 Cool-Down',  color:t.purple},
-                  {role:'finisher', label:'🔴 Finisher',   color:t.red},
-                ] as const).map(({role, label, color}) => (
-                  <button key={role} onClick={()=>{ setPendingRole(role); setSearchEx(''); setExGroup('all'); setExMovement('all'); setExEquipment('all'); setSwapIdx(null); setShowExPicker(true) }}
-                    style={{padding:'9px 4px',borderRadius:10,border:'1px dashed '+color+'50',background:color+'12',color,fontSize:11,fontWeight:700,cursor:'pointer',fontFamily:"'DM Sans',sans-serif"}}>
-                    {label}
-                  </button>
-                ))}
+                </details>
               </div>
-              {/* Open Slot — client picks exercise at runtime (matches program builder) */}
-              <button onClick={()=>{ setSlotConstraint(''); setSlotRole('main'); setSlotTracking('reps'); setSlotSets('3'); setSlotReps('8-10'); setSlotDuration('20'); setSlotFilterType('none'); setSlotFilterValue(''); setShowSlotPicker(true) }}
-                style={{width:'100%',padding:'8px 4px',borderRadius:10,border:`1px dashed ${t.yellow}50`,background:t.yellow+'10',color:t.yellow,fontSize:11,fontWeight:700,cursor:'pointer',fontFamily:"'DM Sans',sans-serif",marginBottom:12}}>
-                🎲 + Open Slot (Client Chooses)
-              </button>
-          </div>
+            </WorkoutBuilder>
+          </fieldset>
         )}
 
         {/* ── EXERCISE PICKER MODAL ── */}
@@ -1044,34 +614,13 @@ export default function CoachWorkoutsPage() {
               <div style={{overflowY:'auto',flex:1,padding:'8px 12px',display:'grid',gap:4}}>
                 <div style={{fontSize:11,color:t.textMuted,padding:'4px 4px 8px',fontWeight:600}}>{filteredEx.length} exercise{filteredEx.length!==1?'s':''}</div>
                 {filteredEx.map((ex:any)=>{
-                  const added = swapIdx === null && buildExercises.some(e=>e.exercise_id===ex.id)
                   return (
-                    <div key={ex.id}
-                      onClick={()=>{
-                        if (swapIdx !== null) {
-                          // Swap mode — replace exercise at swapIdx
-                          setBuildExercises(prev => prev.map((e,i) => i === swapIdx
-                            ? { ...e, exercise_id: ex.id, exercise_name: ex.name }
-                            : e
-                          ))
-                          setSwapIdx(null); setShowExPicker(false)
-                        } else if (!added) {
-                          addExToTemplate(ex)
-                        }
-                      }}
-                      style={{display:'flex',alignItems:'center',gap:12,padding:'10px 12px',borderRadius:10,background:added?t.tealDim:t.surfaceHigh,border:`1px solid ${added?t.teal:t.border}`,cursor:added?'default':'pointer',transition:'all 0.12s'}}
-                      onMouseEnter={e=>{ if(!added) e.currentTarget.style.borderColor=t.teal+'60' }}
-                      onMouseLeave={e=>{ if(!added) e.currentTarget.style.borderColor=t.border }}>
-                      <div style={{flex:1,minWidth:0}}>
-                        <div style={{fontSize:13,fontWeight:600,color:added?t.teal:t.text}}>{ex.name}</div>
-                        {ex.muscles && <div style={{fontSize:11,color:t.textMuted}}>{ex.muscles}{ex.movement_pattern?' · '+ex.movement_pattern:''}</div>}
-                      </div>
-                      {added ? (
-                        <span style={{fontSize:11,fontWeight:700,color:t.teal,flexShrink:0}}>✓ Added</span>
-                      ) : (
-                        <span style={{fontSize:11,fontWeight:700,color:swapIdx!==null?t.orange:t.teal,flexShrink:0}}>{swapIdx!==null?'⇄ Swap':'+ Add'}</span>
-                      )}
-                    </div>
+                    <button key={ex.id} style={{...inp,marginBottom:6,textAlign:'left',cursor:'pointer'}} onClick={()=>{
+                      setDay(withRows(day,buildExercises.map((row,i)=>i!==swapIdx?row:{
+                        ...row,exercise_id:ex.id,exercise:{name:ex.name,muscles:ex.muscles,movement_pattern:ex.movement_pattern}
+                      })))
+                      setSwapIdx(null);setShowExPicker(false)
+                    }}>{ex.name} · ⇄ Swap</button>
                   )
                 })}
                 {filteredEx.length === 0 && (

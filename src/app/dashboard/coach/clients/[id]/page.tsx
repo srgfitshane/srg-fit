@@ -6,6 +6,7 @@ import ProgressPhotosViewer from '@/components/client/ProgressPhotosViewer'
 import { createClient } from '@/lib/supabase-browser'
 import { useRouter, useParams, useSearchParams } from 'next/navigation'
 import { localDateStr } from '@/lib/date'
+import { copyProgramDays } from '@/lib/workout-builder'
 import {
   formatClientActivityDate,
   getClientActivityConfig,
@@ -4266,92 +4267,11 @@ function ProgramTab({ clientId, coachId, program, workouts, supabase, router, t,
     const mode = scheduleMode[progId] || 'add'
 
     try {
-    // Fetch blocks for this program — join exercises so exercise_name populates
-    const { data: blocks } = await supabase.from('workout_blocks')
-      .select('*, block_exercises(*, exercise:exercises(name, muscles))')
-      .eq('program_id', progId)
-      .order('week_number').order('order_index')
-      .throwOnError()
-
-    const { data: { user } } = await supabase.auth.getUser()
-
-    // Delete old assigned sessions if replace mode
-    if (mode === 'replace') {
-      const { data: oldSessions } = await supabase.from('workout_sessions').select('id')
-        .eq('program_id', progId).eq('status', 'assigned')
-        .throwOnError()
-      for (const sess of (oldSessions || [])) {
-        await supabase.from('session_exercises').delete().eq('session_id', sess.id).throwOnError()
-      }
-      await supabase.from('workout_sessions').delete().eq('program_id', progId).eq('status', 'assigned').throwOnError()
-    }
-
-    // Calculate week start (Monday of the start date's week)
-    const start = new Date(startDate + 'T12:00:00')
-    const dayOfWeek = start.getDay()
-    const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek
-    const weekStart = new Date(start)
-    weekStart.setDate(weekStart.getDate() + diffToMonday)
-
-    const DAY_OFFSETS: Record<string,number> = { Mon:0, Tue:1, Wed:2, Thu:3, Fri:4, Sat:5, Sun:6 }
-    const sessionsToInsert: any[] = []
-
-    for (const block of (blocks || [])) {
-      if (!block.day_of_week || !(block.day_of_week in DAY_OFFSETS)) {
-        // Fall back to same day pattern as week 1 block at same order_index
-        const week1Block = (blocks || []).find((b:any) => b.week_number === 1 && b.order_index === block.order_index)
-        if (!week1Block?.day_of_week || !(week1Block.day_of_week in DAY_OFFSETS)) continue
-        block.day_of_week = week1Block.day_of_week
-      }
-      const weekOffset = (block.week_number - 1) * 7
-      const dayOffset = DAY_OFFSETS[block.day_of_week]
-      const sessionDate = new Date(weekStart)
-      sessionDate.setDate(sessionDate.getDate() + weekOffset + dayOffset)
-      sessionsToInsert.push({
-        client_id: clientId,
-        program_id: progId,
-        block_id: block.id,
-        coach_id: user?.id,
-        title: block.day_label || block.name,
-        scheduled_date: localDateStr(sessionDate),
-        date: localDateStr(sessionDate),
-        status: 'assigned',
-        week_number: block.week_number,
-        day_label: block.day_of_week,
+      const {data:count,error}=await supabase.rpc('schedule_builder_program',{
+        p_program:progId,p_start:startDate,p_replace:mode==='replace',
       })
-    }
-
-    if (sessionsToInsert.length > 0) {
-      const { data: insertedSessions } = await supabase.from('workout_sessions').insert(sessionsToInsert).select().throwOnError()
-      // Populate session_exercises from each block
-      for (const session of (insertedSessions || [])) {
-        const block = (blocks || []).find((b:any) => b.id === session.block_id)
-        const exes = (block?.block_exercises || []).sort((a:any,b:any) => a.order_index - b.order_index)
-        if (exes.length === 0) continue
-        await supabase.from('session_exercises').insert(
-          exes.map((ex:any) => ({
-            session_id: session.id,
-            exercise_id: ex.exercise_id || null,
-            exercise_name: ex.is_open_slot ? '' : (ex.exercise?.name || ''),
-            sets_prescribed: ex.sets || 3,
-            reps_prescribed: ex.reps || '',
-            weight_prescribed: ex.target_weight || '',
-            rest_seconds: ex.rest_seconds || null,
-            notes_coach: ex.notes || null,
-            order_index: ex.order_index,
-            exercise_role: ex.exercise_role || 'main',
-            tracking_type: ex.tracking_type || 'reps',
-            duration_seconds: ex.duration_seconds || null,
-            is_open_slot: ex.is_open_slot || false,
-            slot_constraint: ex.slot_constraint || null,
-            slot_filter_type: ex.slot_filter_type || null,
-            slot_filter_value: ex.slot_filter_value || null,
-          }))
-        ).throwOnError()
-      }
-      // Save the start date on the program
-      await saveStartDate(progId, startDate)
-    }
+      if(error || !count)throw error || new Error('Could not confirm the schedule. Check the calendar before retrying.')
+      await saveStartDate(progId,startDate)
 
     setScheduling(null)
     setScheduleDone(progId)
@@ -4416,29 +4336,7 @@ function ProgramTab({ clientId, coachId, program, workouts, supabase, router, t,
         coach_id: coachId, client_id: clientId,
         name: newName.trim(), is_template: false, status: 'active',
       }).select().single().throwOnError()
-      if (newProg && srcId) {
-        const { data: srcBlocks } = await supabase.from('workout_blocks')
-          .select('*, block_exercises(*)')
-          .eq('program_id', srcId)
-          .throwOnError()
-        for (const b of (srcBlocks || [])) {
-          const { data: nb } = await supabase.from('workout_blocks').insert({
-            program_id: newProg.id, name: b.name, day_label: b.day_label,
-            week_number: b.week_number, order_index: b.order_index,
-            day_of_week: b.day_of_week, group_types: b.group_types || {},
-          }).select().single().throwOnError()
-          if (nb) {
-            for (const ex of (b.block_exercises || [])) {
-              await supabase.from('block_exercises').insert({
-                block_id: nb.id, exercise_id: ex.exercise_id,
-                sets: ex.sets, reps: ex.reps, target_weight: ex.target_weight,
-                rest_seconds: ex.rest_seconds, rpe: ex.rpe, notes: ex.notes,
-                order_index: ex.order_index, exercise_role: ex.exercise_role,
-              }).throwOnError()
-            }
-          }
-        }
-      }
+      if(newProg && srcId)await copyProgramDays(supabase,srcId,newProg.id)
       if (newProg) onProgramChange(newProg)
       await load()
       setShowCreate(false)
@@ -4883,7 +4781,7 @@ function ProgramTab({ clientId, coachId, program, workouts, supabase, router, t,
                       value={currentStartDate}
                       onChange={e => setStartDates(prev => ({ ...prev, [p.id]: e.target.value }))}
                       style={{ width:'100%', background:t.surface, border:'1px solid '+t.border, borderRadius:8, padding:'8px 10px', fontSize:13, color:t.text, outline:'none', fontFamily:"'DM Sans',sans-serif", colorScheme:'dark' as const }} />
-                    <div style={{ fontSize:10, color:t.textMuted, marginTop:3 }}>Week 1 starts on the Monday of this week</div>
+                    <div style={{ fontSize:10, color:t.textMuted, marginTop:3 }}>Week 1 starts Monday. Empty days and days without a weekday are skipped.</div>
                   </div>
 
                   {/* Mode toggle */}
@@ -4898,7 +4796,7 @@ function ProgramTab({ clientId, coachId, program, workouts, supabase, router, t,
                       ))}
                     </div>
                     <div style={{ fontSize:10, color:t.textMuted, marginTop:3 }}>
-                      {currentMode === 'replace' ? 'Removes existing assigned sessions first' : 'Keeps existing sessions'}
+                      {currentMode === 'replace' ? 'Replaces unstarted assignments for this program only' : 'Keeps existing sessions'}
                     </div>
                   </div>
                 </div>
