@@ -70,8 +70,33 @@ export function templateDay(template:any, library:LibraryExercise[], week=1, ind
 }
 
 export function copyDay(day:Day,week:number,index:number):Day {
-  return {...day, id:crypto.randomUUID(), week_number:week,order_index:index,
-    block_exercises:day.block_exercises.map(e=>({...e,id:crypto.randomUUID()}))}
+  const copy=structuredClone(day)
+  copy.id=crypto.randomUUID()
+  copy.week_number=week
+  copy.order_index=index
+  for(const row of copy.block_exercises){
+    row.id=crypto.randomUUID()
+    if('block_id' in row)row.block_id=copy.id
+  }
+  return copy
+}
+
+export const trainingWeekdays = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
+
+// Append independent workouts without changing any existing day or its order.
+export function addWorkoutDays(plan:Day[], source:Day, week:number, weekdays:string[]) {
+  const existing=plan.filter(day=>day.week_number===week)
+  const start=Math.max(-1,...existing.map(day=>day.order_index))+1
+  const original=existing.find(day=>day.id===source.id)
+  const targets=weekdays.length
+    ? trainingWeekdays.filter(day=>weekdays.includes(day) && day!==original?.day_of_week)
+    : [null]
+  return targets.map((weekday,index)=>{
+    const day=copyDay(source,week,start+index)
+    day.description=existing[0]?.description
+    day.day_of_week=weekday
+    return day
+  })
 }
 
 export function rowError(day:Day) {

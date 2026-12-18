@@ -132,3 +132,46 @@
   .wb-info>div {display:flex!important;flex-wrap:wrap}
   .wb-config label {flex-basis:100%}
 }
+
+.wb-day-actions {display:flex;flex:1 0 100%;gap:7px;flex-wrap:wrap;align-items:center}
+.wb-day-actions button {padding:6px 11px;background:#202639;border:1px solid #333b53}
+.wb-day-actions .wb-copy-days {background:#11332f;color:var(--green);border-color:#255650}
+.wb-day-actions .wb-delete-day {margin-left:auto;color:#ffa2ab;border-color:#54303f;background:#291922}
+.wb-day-actions .wb-delete-day:hover {background:#462233;color:#ffc6cc}
+.wb-day-title .wb-save-day {font-size:12px;color:#c0cbe0}
+.wb-place {margin:auto;padding:0;border:1px solid #343950;color:#eff2fc;background:#121522;border-radius:18px;width:min(540px,96vw);max-width:96vw;max-height:90dvh;overflow:auto;box-shadow:0 22px 90px #02030999}
+.wb-place::backdrop {background:#050610cd;backdrop-filter:blur(4px)}
+.wb-place-inner {padding:22px;display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+.wb-place header,.wb-place-week,.wb-place footer {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.wb-place h2 {font-size:19px;font-weight:800}
+.wb-place h3 {font-size:14px;font-weight:750}
+.wb-place p,.wb-place span {font-size:13px;line-height:1.5;color:#b4bdd5;overflow-wrap:anywhere}
+.wb-place button,.wb-place input,.wb-place select {padding:8px 11px;border:1px solid #343c52;background:#1c2335;border-radius:10px;font-size:13px;color:#f1f3fc;cursor:pointer;min-height:40px;font-weight:650}
+.wb-place input,.wb-place select {font-size:16px;min-width:0;background:#0d101d}
+.wb-place input {cursor:text;width:100%}
+.wb-place button:hover:not(:disabled) {border-color:#54e1c8}
+.wb-place :focus-visible {outline:2px solid #54e1c8;outline-offset:-2px}
+.wb-place button:disabled {cursor:default;opacity:.45}
+.wb-place .wb-blank {background:#143630;color:#65ebd5;border-color:#2a675c}
+.wb-template-list {overflow:auto;max-height:48dvh;display:grid;gap:8px}
+.wb-place .wb-template,.wb-source {display:grid;gap:4px;padding:12px;text-align:left;overflow-wrap:anywhere;background:#1a2030;border-radius:10px}
+.wb-template strong,.wb-source strong {font-size:15px;font-weight:750}
+.wb-template span {font-size:12px;font-weight:500}
+.wb-weekdays {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
+.wb-weekdays button {padding:9px 0;display:grid;justify-items:center;gap:3px}
+.wb-weekdays span {color:#ffba56}
+.wb-weekdays button[aria-pressed=true] {background:#133e39;border-color:#46ceb8;color:#68ffe6}
+.wb-weekdays button[aria-pressed=true] span {color:#68ffe6}
+.wb-place .wb-overlap {color:#ffca81}
+.wb-place footer {border-top:1px solid #303649;padding-top:14px;flex-wrap:wrap}
+.wb-place footer :first-child {margin-right:auto}
+.wb-place .wb-place-submit {background:#28d1b7;color:#051617;border-color:#28d1b7;font-weight:800}
+@media(max-width:600px){
+  .wb-day-actions {display:grid;grid-template-columns:1fr 1fr}
+  .wb-day-actions button {padding:6px;font-size:13px}
+  .wb-day-actions .wb-delete-day {grid-column:1/-1;margin:0}
+  .wb-place-inner {padding:14px;gap:12px}
+  .wb-weekdays {gap:4px}
+  .wb-place button {min-height:44px}
+  .wb-place footer .wb-place-submit {flex-basis:100%}
+}

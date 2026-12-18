@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {
-  copyDay, equipmentOf, loadLibrary, moveLift, newLift, planChanges, previousEfforts,
+  addWorkoutDays, copyDay, equipmentOf, loadLibrary, moveLift, newLift, planChanges, previousEfforts,
   progressLoads, rowError, summarizeDay, templateDay, templateRows, withRows,
 } from '../src/lib/workout-builder.ts'
 
@@ -39,6 +39,30 @@ assert.equal(rows[0].group_type,'superset')
 assert.equal(rows[0].tempo,'3-1-1-0')
 assert.equal(rows[0].rpe,'8')
 assert.deepEqual(templateRows(templateDay({title:'Example',workout_template_exercises:[...rows].reverse()},library)),rows)
+const existing={...a,day_of_week:'Mon',description:'Strength'}
+const busy={...b,day_of_week:'Fri',order_index:3}
+const repeat=addWorkoutDays([existing,busy],existing,1,['Fri','Wed','Wed','Mon'])
+assert.deepEqual(repeat.map(d=>[d.day_of_week,d.order_index]),[['Wed',4],['Fri',5]])
+assert.equal(new Set([existing,...repeat].map(d=>d.id)).size,3)
+assert.equal(new Set([existing,...repeat].flatMap(d=>d.block_exercises.map(r=>r.id))).size,9)
+for(const copy of repeat)assert.deepEqual(templateRows(copy),templateRows(existing))
+repeat[0].block_exercises[0].sets=7
+repeat[0].group_types.A='triset'
+assert.equal(existing.block_exercises[0].sets,3)
+assert.equal(repeat[1].group_types.A,'superset')
+assert.equal(existing.group_types.A,'superset')
+assert.equal(addWorkoutDays([existing],existing,1,[])[0].day_of_week,null)
+const otherWeek={...busy,week_number:2,description:'Recovery'}
+const across=addWorkoutDays([existing,otherWeek],existing,2,['Mon'])
+assert.equal(across[0].day_of_week,'Mon')
+assert.equal(across[0].description,'Recovery')
+const fromLibrary=addWorkoutDays([],templateDay({title:'Strength',workout_template_exercises:rows},library),1,['Mon','Wed','Fri'])
+assert.equal(fromLibrary.length,3)
+assert.deepEqual(templateRows(fromLibrary[2]),rows)
+const append=planChanges([existing,busy],[existing,busy,...repeat])
+assert.equal(append.p_before.length,0)
+assert.equal(append.p_after.length,2)
+assert.deepEqual(planChanges([existing,busy,...repeat],[existing,busy,repeat[1]]).p_before.map(d=>d.id),[repeat[0].id])
 assert.equal(rowError(a),'')
 assert.ok(rowError(withRows(a,[{...third,duration_seconds:0}])))
 assert.ok(rowError(withRows(a,[{...first,sets:1.5}])))

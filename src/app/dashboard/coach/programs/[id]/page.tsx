@@ -1,13 +1,13 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { createClient } from '@/lib/supabase-browser'
 import { useRouter, useParams } from 'next/navigation'
 import { localDateStr } from '@/lib/date'
 import WorkoutBuilder from '@/components/coach/WorkoutBuilder'
 import {
-  copyDay, libraryColumns, loadLibrary, newLift, nextLetter, planChanges, progressLoads,
-  rowError, templateDay, templateRows, withRows, type Day, type Lift,
+  addWorkoutDays, copyDay, libraryColumns, loadLibrary, newLift, nextLetter, planChanges, progressLoads, trainingWeekdays,
+  rowError, templateDay, templateRows, withRows, type Day, type LibraryExercise, type Lift,
 } from '@/lib/workout-builder'
 
 const t = {
@@ -44,6 +44,119 @@ const GROUP_TYPES = [
   { value:'contrast',  label:'Contrast/PAP',    icon:'⚖' },
 ]
 const GROUP_TYPE_MAP: Record<string,{label:string,icon:string}> = Object.fromEntries(GROUP_TYPES.map(g=>[g.value,g]))
+
+function WorkoutDayPicker({source,activeWeek,weeks,blocks,coachId,library,onAdd,onClose}:{
+  source:Day|null; activeWeek:number; weeks:number[]; blocks:Day[]; coachId:string
+  library:LibraryExercise[]; onAdd:(day:Day,week:number,days:string[])=>void; onClose:()=>void
+}) {
+  const dialog=useRef<HTMLDialogElement>(null)
+  const [workout,setWorkout]=useState(source)
+  const [week,setWeek]=useState(activeWeek)
+  const [selected,setSelected]=useState<string[]>([])
+  const [templates,setTemplates]=useState<any[]|null>(null)
+  const [search,setSearch]=useState('')
+  const [failure,setFailure]=useState(false)
+  const [attempt,retry]=useState(0)
+  const byDay=blocks.filter(d=>d.week_number===week)
+  const original=source?.week_number===week ? source.day_of_week : null
+  const populated=byDay.filter(d=>d.day_of_week && d.block_exercises.length)
+  const overlaps=populated.filter(d=>selected.includes(d.day_of_week!))
+  const matches=templates?.filter(t=>t.title.toLowerCase().includes(search.trim().toLowerCase()))
+
+  useEffect(()=>{
+    const el=dialog.current!
+    el.showModal()
+    return ()=>el.close()
+  },[])
+  useEffect(()=>{
+    if(source)return
+    let ignore=false
+    async function loadTemplates() {
+      setFailure(false)
+      try {
+        const {data,error}=await createClient().from('workout_templates')
+          .select('*, workout_template_exercises(*)').eq('coach_id',coachId)
+          .order('created_at',{ascending:false})
+        if(error)throw error
+        if(!ignore)setTemplates(data || [])
+      }catch { if(!ignore)setFailure(true) }
+    }
+    loadTemplates()
+    return ()=>{ignore=true}
+  },[source,coachId,attempt])
+
+  function toggle(day:string) {
+    setSelected(prev=>prev.includes(day)?prev.filter(d=>d!==day):[...prev,day])
+  }
+  return <dialog ref={dialog} aria-labelledby="wb-picker-title" className="wb-place"
+    onCancel={onClose} onClick={e=>{if(e.target===dialog.current)onClose()}}>
+    <div className="wb-place-inner">
+      <header>
+        <h2 id="wb-picker-title">{source?'Copy to days':workout?'Choose days':'Add a day · Week '+activeWeek}</h2>
+        <button aria-label="Close" onClick={onClose}>✕</button>
+      </header>
+      {!workout ? <>
+        <button className="wb-blank" onClick={()=>onAdd(templateDay({title:'Day '+(byDay.length+1)},library),week,[])}>
+          ➕ Blank day
+        </button>
+        <h3>Workout library</h3>
+        <input type="search" aria-label="Search saved workouts" placeholder="Search saved workouts…" value={search}
+          onChange={e=>setSearch(e.target.value)}/>
+        <div className="wb-template-list">
+          {failure ? <p role="alert">Couldn’t load workouts. <button onClick={()=>retry(n=>n+1)}>Retry</button></p> :
+            !matches ? <p>Loading workouts…</p> : !matches.length ?
+              <p>{templates?.length?'No matching workouts.':'Save a workout in 💪 Workouts to use it here.'}</p> :
+              matches.map(tmpl=>{
+                const rows=[...(tmpl.workout_template_exercises || [])].sort((a,b)=>a.order_index-b.order_index)
+                return <button key={tmpl.id} className="wb-template" onClick={()=>setWorkout(templateDay(tmpl,library))}>
+                  <strong>{tmpl.title}</strong>
+                  <span>{[rows.length+(rows.length===1?' exercise':' exercises'),tmpl.category,tmpl.difficulty,
+                    tmpl.estimated_minutes && '⏱ '+tmpl.estimated_minutes+' min'].filter(Boolean).join(' · ')}</span>
+                  <span>{rows.slice(0,4).map(r=>r.exercise_name+' '+r.sets_prescribed+'×'+
+                    (r.tracking_type==='time'?r.duration_seconds+'s':r.reps_prescribed)).join(' · ')}
+                    {rows.length>4?' +'+(rows.length-4)+' more':''}</span>
+                </button>
+              })}
+        </div>
+      </> : <>
+        <div className="wb-source">
+          <strong>{workout.day_label || workout.name || 'Untitled day'}</strong>
+          <p>{workout.block_exercises.length} {workout.block_exercises.length===1?'exercise':'exercises'} · Each copy can be edited separately.</p>
+        </div>
+        <div className="wb-place-week">
+          <h3>Choose one or more days</h3>
+          {weeks.length>1 ? <select aria-label="Destination week" value={week} onChange={e=>{
+            setWeek(Number(e.target.value));setSelected([])
+          }}>{weeks.map(w=><option key={w} value={w}>Week {w}</option>)}</select> : <span>Week {week}</span>}
+        </div>
+        <div className="wb-weekdays" role="group" aria-label="Weekdays">
+          {trainingWeekdays.map(day=>{
+            const occupied=populated.some(d=>d.day_of_week===day)
+            return <button key={day} disabled={original===day} aria-pressed={selected.includes(day)}
+              aria-label={day} title={original===day?'Original workout':occupied?'Already has a workout':day}
+              onClick={()=>toggle(day)}>
+              {day}<span aria-hidden="true">{original===day?'—':selected.includes(day)?'✓':occupied?'●':'+'}</span>
+            </button>
+          })}
+        </div>
+        {original && <p>{original} is the original workout.</p>}
+        {overlaps.length>0 ? <p className="wb-overlap" role="status">
+          Already planned on {overlaps.map(d=>d.day_of_week+' ('+(d.day_label || d.name)+')').join(', ')}.
+          {' '}Existing workouts stay in place. Each copy adds a separate workout.
+        </p> : populated.some(d=>d.day_of_week!==original) && <p>● Already planned. Existing workouts stay in place.</p>}
+        <footer>
+          {source ? <button onClick={onClose}>Cancel</button> :
+            <button onClick={()=>{setWorkout(null);setSelected([]);setWeek(activeWeek)}}>← Library</button>}
+          {!selected.length && (!source || week!==activeWeek) &&
+            <button onClick={()=>onAdd(workout,week,[])}>Add unscheduled</button>}
+          <button className="wb-place-submit" disabled={!selected.length} onClick={()=>onAdd(workout,week,selected)}>
+            {selected.length?'Add to '+selected.length+(selected.length===1?' day':' days'):'Add to days'}
+          </button>
+        </footer>
+      </>}
+    </div>
+  </dialog>
+}
 
 export default function ProgramBuilder() {
   const [program,    setProgram]    = useState<any>(null)
@@ -99,6 +212,10 @@ export default function ProgramBuilder() {
   const [baseline,setBaseline] = useState<Day[]>([])
   const [selectedDay,selectDay] = useState('')
   const [dirty,setDirty] = useState(false)
+  const [picker,setPicker]=useState<{source:Day|null}|null>(null)
+  const [lastDayChange,setLastDayChange]=useState<{
+    blocks:Day[]; week:number; selected:string; dirty:boolean; message:string
+  }|null>(null)
   const [error,setError] = useState('')
   const [refreshRequired,setRefreshRequired]=useState(false)
   const [draftIssue,setDraftIssue] = useState(false)
@@ -115,6 +232,8 @@ export default function ProgramBuilder() {
   useEffect(()=>{
     let cancelled=false
     setLoading(true)
+    setPicker(null)
+    setLastDayChange(null)
     setDirty(false)
     setProgram(null)
     setError('')
@@ -160,12 +279,14 @@ export default function ProgramBuilder() {
   },[program,programId,draftKey,dirty,baseline,blocks,activeWeek,selectedDay])
 
   function edit(next:Day[]) {
+    setLastDayChange(null)
     setSavedFlash(false)
     setBlocks(next)
     setDirty(true)
     setError('')
   }
   function clearDraft() {
+    setLastDayChange(null)
     try { sessionStorage.removeItem(draftKey) } catch {}
     setDirty(false)
   }
@@ -205,7 +326,6 @@ export default function ProgramBuilder() {
   const weeks = [...new Set(blocks.map(b => b.week_number))].sort((a,b)=>a-b)
   const totalWeeks = weeks.length || 1
   const blocksForWeek = (w:number)=>blocks.filter(b=>b.week_number===w).sort((a,b)=>a.order_index-b.order_index)
-  const nextIndex = (week:number)=>Math.max(-1,...blocksForWeek(week).map(d=>d.order_index))+1
   function moveWeek(week:number,dir:-1|1) {
     const other=week+dir
     if(!weeks.includes(other))return
@@ -253,35 +373,48 @@ export default function ProgramBuilder() {
     setView('builder')
   }
   const duplicateWeek=(week:number)=>addWeek(week)
-  function addDayFromTemplate(week:number,template:any) {
-    const day=templateDay(template,exercises,week,nextIndex(week))
-    day.description=blocksForWeek(week)[0]?.description
-    edit([...blocks,day])
-    selectDay(day.id)
-    setShowAddDay(null)
+  function rememberDays(message:string) {
+    setLastDayChange({blocks,week:activeWeek,selected:selectedDay,dirty,message})
   }
-  function addDay(week:number) {
-    addDayFromTemplate(week,{title:'Day '+(blocksForWeek(week).length+1)})
+  function undoDayChange() {
+    if(!lastDayChange)return
+    edit(lastDayChange.blocks)
+    setActiveWeek(lastDayChange.week)
+    selectDay(lastDayChange.selected)
+    if(!lastDayChange.dirty)clearDraft()
   }
-  function dayAction(day:Day,action:string) {
-    if(action==='template'){saveBlockAsTemplate(day);return}
-    if(action==='delete'){
-      if(!confirm('Remove '+day.name+' from your draft?'))return
-      if(blocksForWeek(day.week_number).length===1 && totalWeeks>1){deleteWeek(day.week_number);return}
-      edit(blocks.filter(b=>b.id!==day.id))
-      return
-    }
-    const week=action==='duplicate' ? day.week_number : Number(action)
-    if(!weeks.includes(week))return
-    const copy=copyDay(day,week,nextIndex(week))
-    copy.description=blocksForWeek(week)[0]?.description
-    if(action==='duplicate'){
-      copy.day_label=copy.name=day.name+' (copy)'
-      copy.day_of_week=null
-    }
-    edit([...blocks,copy])
-    selectDay(copy.id)
+  function addDays(source:Day,week:number,days:string[]) {
+    const added=addWorkoutDays(blocks,source,week,days)
+    if(!added.length)return
+    edit([...blocks,...added])
     setActiveWeek(week)
+    selectDay(added[0].id)
+    setPicker(null)
+    rememberDays(days.length ? 'Added '+source.name+' to '+added.map(d=>d.day_of_week).join(', ')+' in week '+week+'.'
+      : 'Added '+source.name+' to week '+week+'. Choose a weekday to schedule it.')
+  }
+  function duplicateDay(day:Day) {
+    const label=day.day_label || day.name || 'Workout'
+    const taken=new Set(blocksForWeek(activeWeek).map(d=>d.day_label || d.name))
+    let name=label+' (copy)'
+    for(let i=2;taken.has(name);i++)name=label+' (copy '+i+')'
+    addDays({...day,name,day_label:name},activeWeek,[])
+  }
+  function deleteDay(day:Day) {
+    const week=day.week_number
+    const siblings=blocksForWeek(week)
+    const removeWeek=siblings.length===1 && totalWeeks>1
+    const label=day.day_label || day.name || 'Untitled day'
+    const impact=removeWeek ? ' This is the only day in week '+week+'. This will also remove that week.'+
+      (week<Math.max(...weeks)?' Later weeks will move one week earlier.':'') : ''
+    if(!confirm('Delete “'+label+'” from week '+week+'?'+impact+' Already assigned sessions will stay on the client’s calendar.'))return
+    if(removeWeek)deleteWeek(week)
+    else {
+      const index=siblings.findIndex(d=>d.id===day.id)
+      edit(blocks.filter(b=>b.id!==day.id))
+      selectDay(siblings[index+1]?.id || siblings[index-1]?.id || '')
+    }
+    rememberDays('Removed '+label+' from the draft.')
   }
   function addExercise(blockId:string,exerciseId:string,created?:any) {
     const ex=created || exercises.find(e=>e.id===exerciseId)
@@ -370,9 +503,6 @@ export default function ProgramBuilder() {
     setShowAddEx(null)
   }
 
-  const [showAddDay, setShowAddDay]   = useState<number|null>(null)
-  const [addDayTmplLoading, setAddDayTmplLoading] = useState(false)
-  const [addDayTemplates, setAddDayTemplates] = useState<any[]>([])
 
   // Top-bar +Week now opens a small picker so coach can choose which
   // week to copy from (defaults to active week) or start blank. Open
@@ -388,10 +518,9 @@ export default function ProgramBuilder() {
   const [sendError, setSendError] = useState('')
   const [sentCount,setSentCount]=useState(0)
 
-  const weekdays=['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
-  const preview=blocks.filter(d=>d.block_exercises.length && weekdays.includes(d.day_of_week)).map(day=>{
+  const preview=blocks.filter(d=>d.block_exercises.length && trainingWeekdays.includes(d.day_of_week)).map(day=>{
     const date=new Date(sendStartDate+'T12:00:00')
-    date.setDate(date.getDate()-(date.getDay()+6)%7+7*(day.week_number-1)+weekdays.indexOf(day.day_of_week))
+    date.setDate(date.getDate()-(date.getDay()+6)%7+7*(day.week_number-1)+trainingWeekdays.indexOf(day.day_of_week))
     return {id:day.id,name:day.day_label||day.name,date:localDateStr(date)}
   }).sort((a,b)=>a.date.localeCompare(b.date))
   async function sendToClient() {
@@ -407,19 +536,6 @@ export default function ProgramBuilder() {
       setSendDone(true)
     }catch(err:any){setSendError(err.message || 'Check the calendar before retrying.')}
     finally {setSendingSessions(false)}
-  }
-
-  const openAddDay = async (weekNum: number) => {
-    setShowAddDay(weekNum)
-    setAddDayTmplLoading(true)
-    const { data: { user } } = await supabase.auth.getUser()
-    const { data: tmpl } = await supabase
-      .from('workout_templates')
-      .select(`*, workout_template_exercises(*)`)
-      .eq('coach_id', user!.id)
-      .order('created_at', { ascending: false })
-    setAddDayTemplates(tmpl || [])
-    setAddDayTmplLoading(false)
   }
 
   const muscleGroups    = [...new Set(exercises.flatMap((e:any) => Array.isArray(e.muscles) ? e.muscles.map((m:string)=>m.trim()) : []).filter(Boolean))].sort() as string[]
@@ -553,6 +669,10 @@ export default function ProgramBuilder() {
         {(dirty || error) && <div className="wb-actions" role="status">
           {error && <span role="alert">{error}</span>}
           {dirty && <>
+            {lastDayChange && <>
+              <span>{lastDayChange.message}</span>
+              <button onClick={undoDayChange}>Undo</button>
+            </>}
             <span>{draftIssue?'Draft storage unavailable. Save before leaving.':'Unsaved changes in this tab.'} Save before scheduling.</span>
             <button onClick={discard}>Discard changes</button>
           </>}
@@ -635,7 +755,7 @@ export default function ProgramBuilder() {
             days={blocksForWeek(activeWeek)} selected={selectedDay} onSelect={selectDay}
             onChange={next=>edit(blocks.map(b=>next.find(d=>d.id===b.id) || b))}
             coachId={program.coach_id} clientId={program.client_id} library={exercises} disabled={saving}
-            onAddDay={()=>openAddDay(activeWeek)}
+            onAddDay={()=>setPicker({source:null})}
             onAdd={(id,role)=>{setSwapExId(null);openAddEx(id,role)}}
             onSlot={blockId=>{
               setOpenSlotModal({blockId}); setSlotConstraint(''); setSlotRole('main'); setSlotTracking('reps')
@@ -645,13 +765,14 @@ export default function ProgramBuilder() {
               setSwapExId(blocks.find(b=>b.id===id).block_exercises[i].id)
               setShowAddEx(id);setExSearch('');setExGroup('all');setExEquipment('all');setExMovement('all');setAddExTab('exercise')
             }}
-            tools={day=><select aria-label="Day actions" value="" onChange={e=>dayAction(day,e.target.value)}>
-              <option value="">Day actions</option>
-              <option value="template">💾 Save to workout library</option>
-              <option value="duplicate">📋 Duplicate day</option>
-              {weeks.filter(w=>w!==activeWeek).map(w=><option key={w} value={w}>Copy to week {w}</option>)}
-              <option value="delete">🗑 Delete day</option>
-            </select>}
+            tools={day=><>
+              <button className="wb-save-day" onClick={()=>saveBlockAsTemplate(day)}>💾 Save to library</button>
+              <div className="wb-day-actions" role="group" aria-label="Day actions">
+                <button onClick={()=>duplicateDay(day)} title="Make a separate, unscheduled copy">📋 Duplicate day</button>
+                <button className="wb-copy-days" onClick={()=>setPicker({source:day})}>Copy to days…</button>
+                <button className="wb-delete-day" onClick={()=>deleteDay(day)}>🗑 Delete day</button>
+              </div>
+            </>}
           />
         </>}
 
@@ -979,70 +1100,9 @@ export default function ProgramBuilder() {
           </div>
         )}
 
-        {/* Add Day Modal — blank or from template */}
-        {showAddDay !== null && (
-          <div onClick={()=>setShowAddDay(null)} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.85)', backdropFilter:'blur(10px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:20 }}>
-            <div onClick={e=>e.stopPropagation()} style={{ background:t.surface, border:'1px solid '+t.border, borderRadius:20, width:'100%', maxWidth:520, padding:24, maxHeight:'85vh', display:'flex', flexDirection:'column' as any }}>
-              <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:16 }}>
-                <div style={{ fontSize:15, fontWeight:800 }}>Add Day — Week {showAddDay}</div>
-                <span onClick={()=>setShowAddDay(null)} style={{ cursor:'pointer', color:t.textMuted, fontSize:22 }}>×</span>
-              </div>
-
-              {/* Blank day button */}
-              <button onClick={async ()=>{ await addDay(showAddDay!); setShowAddDay(null) }}
-                style={{ width:'100%', background:t.surfaceHigh, border:`1px solid ${t.border}`, borderRadius:12, padding:'14px 16px', marginBottom:14, display:'flex', alignItems:'center', gap:12, cursor:'pointer', textAlign:'left' as const, fontFamily:"'DM Sans',sans-serif" }}>
-                <div style={{ width:40, height:40, borderRadius:10, background:t.tealDim, border:`1px solid ${t.teal}40`, display:'flex', alignItems:'center', justifyContent:'center', fontSize:20, flexShrink:0 }}>➕</div>
-                <div>
-                  <div style={{ fontSize:13, fontWeight:700, color:t.text }}>Blank Day</div>
-                  <div style={{ fontSize:11, color:t.textMuted }}>Start with an empty day and add exercises manually</div>
-                </div>
-              </button>
-
-              <div style={{ fontSize:11, fontWeight:800, color:t.textMuted, textTransform:'uppercase', letterSpacing:'0.08em', marginBottom:10 }}>Or pick from Workout Library</div>
-
-              <div style={{ overflowY:'auto', flex:1 }}>
-                {addDayTmplLoading ? (
-                  <div style={{ textAlign:'center', padding:32, color:t.textMuted, fontSize:13 }}>Loading...</div>
-                ) : addDayTemplates.length === 0 ? (
-                  <div style={{ textAlign:'center', padding:32, color:t.textMuted, fontSize:13 }}>
-                    No workouts in your library yet.<br/>
-                    <span style={{ color:t.teal }}>Build some in 💪 Workouts first.</span>
-                  </div>
-                ) : addDayTemplates.map(tmpl => {
-                  const exCount = tmpl.workout_template_exercises?.length || 0
-                  const preview = (tmpl.workout_template_exercises || [])
-                    .sort((a:any,b:any)=>a.order_index-b.order_index).slice(0,4)
-                  return (
-                    <div key={tmpl.id} onClick={()=>addDayFromTemplate(showAddDay!, tmpl)}
-                      style={{ background:t.surfaceUp, border:'1px solid '+t.border, borderRadius:12, padding:'12px 14px', marginBottom:8, cursor:'pointer', transition:'border-color 0.15s' }}
-                      onMouseEnter={e=>(e.currentTarget.style.borderColor=t.orange+'60')}
-                      onMouseLeave={e=>(e.currentTarget.style.borderColor=t.border)}>
-                      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:6 }}>
-                        <div style={{ fontWeight:700, fontSize:13 }}>{tmpl.title}</div>
-                        <span style={{ fontSize:10, fontWeight:700, color:t.orange, background:t.orangeDim, border:'1px solid '+t.orange+'30', borderRadius:20, padding:'2px 8px', flexShrink:0 }}>
-                          {exCount} exercise{exCount!==1?'s':''}
-                        </span>
-                      </div>
-                      <div style={{ display:'flex', gap:4, flexWrap:'wrap' as const, marginBottom:6 }}>
-                        <span style={{ fontSize:10, padding:'1px 7px', borderRadius:20, background:t.surfaceHigh, color:t.textMuted }}>{tmpl.category}</span>
-                        <span style={{ fontSize:10, padding:'1px 7px', borderRadius:20, background:t.surfaceHigh, color:t.textMuted }}>{tmpl.difficulty}</span>
-                        {tmpl.estimated_minutes && <span style={{ fontSize:10, padding:'1px 7px', borderRadius:20, background:t.surfaceHigh, color:t.textMuted }}>⏱ {tmpl.estimated_minutes}m</span>}
-                      </div>
-                      {preview.map((ex:any,i:number) => (
-                        <div key={i} style={{ fontSize:11, color:t.textDim, display:'flex', gap:6, marginBottom:2 }}>
-                          <span style={{ color:t.orange, fontWeight:700, minWidth:14 }}>{i+1}.</span>
-                          <span>{ex.exercise_name}</span>
-                          <span style={{ color:t.textMuted }}>{ex.sets_prescribed}×{ex.reps_prescribed}</span>
-                        </div>
-                      ))}
-                      {exCount > 4 && <div style={{ fontSize:10, color:t.textMuted, marginTop:2 }}>+{exCount-4} more</div>}
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          </div>
-        )}
+        {picker && <WorkoutDayPicker source={picker.source} activeWeek={activeWeek} weeks={weeks}
+          blocks={blocks} coachId={program.coach_id} library={exercises}
+          onAdd={addDays} onClose={()=>setPicker(null)}/>}
 
       </div>
 
@@ -1370,7 +1430,7 @@ export default function ProgramBuilder() {
 
 
 // ── CalendarView ─────────────────────────────────────────────────────────
-const DAYS = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
+const DAYS = trainingWeekdays
 
 function CalendarView({ blocks, weeks, activeWeek, setActiveWeek, onBlocksChange, onEditWeek }: {
   blocks:any[], weeks:number[], activeWeek:number, setActiveWeek:(week:number)=>void,

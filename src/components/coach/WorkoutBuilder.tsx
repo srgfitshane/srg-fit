@@ -179,6 +179,7 @@ export default function WorkoutBuilder({days,selected,library,coachId,clientId,o
   const [notice,setNotice]=useState('')
   const [mobileLibrary,toggleLibrary]=useState(false)
   const day=days.find(d=>d.id===selected) || days[0]
+  useEffect(()=>{setNotice('');expand('')},[day?.id])
   if(!day) return <div className="wb-empty">
     <strong>Start your first week</strong>
     <span>Add three blank days above or start with one workout.</span>
@@ -250,7 +251,7 @@ export default function WorkoutBuilder({days,selected,library,coachId,clientId,o
       {children}
       {onAddDay && <div className="wb-days" aria-label="Training days">
         {days.map((d,i)=><button key={d.id} {...dropTarget(d)} aria-current={d===day?'step':undefined}
-          onClick={()=>{onSelect(d.id);setNotice('');expand('')}}>
+          onClick={()=>onSelect(d.id)}>
           <small>{d.day_of_week || 'Day '+(i+1)} · {d.block_exercises.length} {d.block_exercises.length===1?'exercise':'exercises'}</small>
           <strong>{d.day_label || d.name || 'Untitled day'}</strong>
         </button>)}
